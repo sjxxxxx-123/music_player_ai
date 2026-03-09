@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from openai import OpenAI
+
+
+class LLMGateway:
+    def __init__(self) -> None:
+        self._api_key = os.getenv("OPENAI_API_KEY")
+        self._base_url = os.getenv("OPENAI_BASE_URL")
+        self._default_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        self._client = None
+
+        if self._api_key:
+            self._client = OpenAI(api_key=self._api_key, base_url=self._base_url)
+
+    @property
+    def enabled(self) -> bool:
+        return self._client is not None
+
+    def generate(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float = 0.2,
+    ) -> str:
+        if not self._client:
+            # Fallback keeps the system functional even without external LLM credentials.
+            user_text = ""
+            for item in reversed(messages):
+                if item.get("role") == "user":
+                    user_text = item.get("content", "")
+                    break
+            return f"当前未配置外部 LLM。以下是基于规则的回复：\n\n{user_text}"
+
+        completion = self._client.chat.completions.create(
+            model=model or self._default_model,
+            messages=messages,
+            temperature=temperature,
+        )
+        return completion.choices[0].message.content or ""
+
+
+llm_gateway = LLMGateway()

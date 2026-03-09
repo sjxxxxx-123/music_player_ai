@@ -1,0 +1,50 @@
+app:
+  name: AI Knowledge Base Platform
+  version: 0.1.0
+
+database:
+  url: sqlite:///./app.db
+
+security:
+  jwt_secret_key: ${JWT_SECRET_KEY}
+  jwt_algorithm: HS256
+  access_token_expire_minutes: 120
+
+models:
+  model_root_path: ./models
+  default_embedding_model: bge-base-zh-v1.5
+
+vector_db:
+  chroma_persist_path: ./data/chroma
+
+chat:
+  default_model: qwen-3.5-plus
+  retrieval_top_k: 5
+  score_threshold: 0.55
+  sse_chunk_size: 40
+
+memory:
+  backend: memory
+  redis_url: redis://localhost:6379/0
+  max_messages: 80
+
+pandas_analyzer:
+  dataset_root_path: ./data/datasets
+  execution_timeout_seconds: 12
+
+upload:
+  max_file_size_mb: 20
+  allowed_extensions:
+    - pdf
+    - txt
+    - md
+    - docx
+
+cors:
+  allow_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+  allow_methods:
+    - "*"
+  allow_headers:
+    - "*"

@@ -1,0 +1,20 @@
+# 基础依赖（适配 Python 3.12+/3.13+）
+numpy==2.3.3         # 唯一支持 Python 3.13 的 1.x 稳定版
+openai==1.65.0         # 新版 openai 1.x 最新稳定版（适配高版本 Python）
+# LangChain 生态（2025 最新兼容版）
+langchain==1.17.0      # 适配 openai 1.x 和 Python 3.13
+langchain-core==0.3.8  # 官方适配 Python 3.13 的版本
+langchain-community==0.3.0
+langchain-chroma==0.1.5
+langchain-text-splitters==0.3.0
+langgraph==0.2.35      # 适配 langchain 1.17.0
+# 核心依赖（高版本兼容）
+chromadb==0.5.15       # 升级到支持 numpy 1.27.0 和 Python 3.13 的版本
+PyYAML==6.0.2
+fastapi==0.115.0
+pandas==2.2.3          # 适配 Python 3.13
+passlib==1.7.4
+pydantic==2.9.2
+redis==5.2.1
+sqlalchemy==2.0.36
+uvicorn==0.30.6

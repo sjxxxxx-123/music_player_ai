@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field, ValidationError
+
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
+DEFAULT_CONFIG_PATH = BASE_DIR / "config" / "config.yaml"
+_ENV_VAR_PATTERN = re.compile(r"^\$\{([A-Z0-9_]+)\}$")
+
+load_dotenv(BASE_DIR / ".env")
+
+
+class AppSettings(BaseModel):
+    name: str = "AI Knowledge Base Platform"
+    version: str = "0.1.0"
+
+
+class DatabaseSettings(BaseModel):
+    url: str = "sqlite:///./app.db"
+
+
+class SecuritySettings(BaseModel):
+    jwt_secret_key: str
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 120
+
+
+class ModelSettings(BaseModel):
+    model_root_path: str
+    default_embedding_model: str
+
+
+class VectorDBSettings(BaseModel):
+    chroma_persist_path: str
+
+
+class ChatSettings(BaseModel):
+    default_model: str = "qwen-3.5-plus"
+    retrieval_top_k: int = Field(default=5, ge=1, le=20)
+    score_threshold: float = Field(default=0.55, ge=0.0)
+    sse_chunk_size: int = Field(default=40, ge=1)
+
+
+class MemorySettings(BaseModel):
+    backend: str = "memory"
+    redis_url: str | None = None
+    max_messages: int = Field(default=80, ge=10)
+
+
+class PandasAnalyzerSettings(BaseModel):
+    dataset_root_path: str = "./data/datasets"
+    execution_timeout_seconds: int = Field(default=12, ge=1, le=120)
+
+
+class UploadSettings(BaseModel):
+    max_file_size_mb: int = Field(default=20, ge=1)
+    allowed_extensions: list[str] = Field(default_factory=lambda: ["pdf", "txt", "md", "docx"])
+
+
+class CORSSettings(BaseModel):
+    allow_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    allow_methods: list[str] = Field(default_factory=lambda: ["*"])
+    allow_headers: list[str] = Field(default_factory=lambda: ["*"])
+
+
+class Settings(BaseModel):
+    app: AppSettings
+    database: DatabaseSettings
+    security: SecuritySettings
+    models: ModelSettings
+    vector_db: VectorDBSettings
+    chat: ChatSettings = Field(default_factory=ChatSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
+    pandas_analyzer: PandasAnalyzerSettings = Field(default_factory=PandasAnalyzerSettings)
+    upload: UploadSettings
+    cors: CORSSettings
+
+
+def _resolve_env_placeholders(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _resolve_env_placeholders(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_env_placeholders(item) for item in value]
+    if isinstance(value, str):
+        match = _ENV_VAR_PATTERN.match(value)
+        if not match:
+            return value
+        env_key = match.group(1)
+        env_value = os.getenv(env_key)
+        if env_value is None:
+            raise ValueError(f"Environment variable '{env_key}' is required by config.")
+        return env_value
+    return value
+
+
+def load_settings(config_path: Path | None = None) -> Settings:
+    path = config_path or DEFAULT_CONFIG_PATH
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+
+    with path.open("r", encoding="utf-8") as file:
+        raw_data = yaml.safe_load(file) or {}
+
+    resolved_data = _resolve_env_placeholders(raw_data)
+
+    try:
+        return Settings.model_validate(resolved_data)
+    except ValidationError as exc:
+        raise ValueError(f"Invalid configuration: {exc}") from exc
+
+
+settings = load_settings()
