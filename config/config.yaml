@@ -1,9 +1,11 @@
 app:
   name: AI Knowledge Base Platform
   version: 0.1.0
+  external_prefix_aliases:
+    - /ai-api
 
 database:
-  url: sqlite:///./app.db
+  url: mysql+pymysql://root:123456@localhost:3306/music?charset=utf8mb4
 
 security:
   jwt_secret_key: ${JWT_SECRET_KEY}
@@ -19,6 +21,10 @@ vector_db:
 
 chat:
   default_model: qwen-3.5-plus
+  routing_model: qwen-turbo
+  tool_call_model: qwen-turbo
+  pandas_generation_model: qwen-max
+  tools_registry_file: ./data/tools/tools.yaml
   retrieval_top_k: 5
   score_threshold: 0.55
   sse_chunk_size: 40

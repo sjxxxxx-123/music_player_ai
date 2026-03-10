@@ -65,6 +65,7 @@ def _stream_openai_chunks(
     corrected_question: str | None,
     searched_knowledge_base_ids: list[int],
     citations: list[dict],
+    tool_calls: list[dict],
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -90,7 +91,13 @@ def _stream_openai_chunks(
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "choices": [
+            {
+                "index": 0,
+                "delta": ({"tool_calls": tool_calls} if tool_calls else {}),
+                "finish_reason": "tool_calls" if tool_calls else "stop",
+            }
+        ],
         "route": route,
         "recognized_intent": recognized_intent,
         "conversation_id": conversation_id,
@@ -130,16 +137,22 @@ def chat_completions(
             corrected_question=result.get("corrected_question"),
             searched_knowledge_base_ids=result.get("searched_knowledge_base_ids", []),
             citations=result.get("citations", []),
+            tool_calls=result.get("tool_calls", []),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
 
+    finish_reason = "tool_calls" if result.get("tool_calls") else "stop"
     return ChatCompletionResponse(
         id=response_id,
         created=created,
         model=model,
         choices=[
             ChatCompletionChoice(
-                message=ChatChoiceMessage(content=result["answer_markdown"]),
+                message=ChatChoiceMessage(
+                    content=result["answer_markdown"],
+                    tool_calls=result.get("tool_calls") or None,
+                ),
+                finish_reason=finish_reason,
             )
         ],
         conversation_id=result["conversation_id"],
@@ -302,7 +315,11 @@ def quick_ask(
         model=settings.chat.default_model,
         choices=[
             ChatCompletionChoice(
-                message=ChatChoiceMessage(content=completion["answer_markdown"]),
+                message=ChatChoiceMessage(
+                    content=completion["answer_markdown"],
+                    tool_calls=completion.get("tool_calls") or None,
+                ),
+                finish_reason=("tool_calls" if completion.get("tool_calls") else "stop"),
             )
         ],
         conversation_id=completion["conversation_id"],

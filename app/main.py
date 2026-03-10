@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
 from app.api.routes.qwen_proxy import router as qwen_proxy_router
+from app.api.routes.unified_chat import router as unified_chat_router
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.models import Base
@@ -33,3 +34,25 @@ def health() -> dict[str, str]:
 
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(qwen_proxy_router)
+app.include_router(unified_chat_router)
+
+
+def _normalize_prefix(prefix: str) -> str:
+    value = (prefix or "").strip()
+    if not value:
+        return ""
+    if not value.startswith("/"):
+        value = f"/{value}"
+    return value.rstrip("/")
+
+
+for raw_prefix in settings.app.external_prefix_aliases:
+    alias = _normalize_prefix(raw_prefix)
+    if not alias:
+        continue
+
+    # Compatibility aliases for upstream gateways that preserve external prefixes
+    # (for example: /ai-api/api/v1/chat/completions).
+    app.include_router(api_router, prefix=f"{alias}/api/v1", include_in_schema=False)
+    app.include_router(qwen_proxy_router, prefix=alias, include_in_schema=False)
+    app.include_router(unified_chat_router, prefix=alias, include_in_schema=False)

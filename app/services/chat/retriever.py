@@ -230,6 +230,13 @@ def retrieve_knowledge_sources(
                 SourceItem(
                     id=source_id,
                     score=round(score, 4),
+                    source_location=str(
+                        metadata.get("preview_url")
+                        or metadata.get("file_path")
+                        or metadata.get("source")
+                        or metadata.get("document_title")
+                        or source_id
+                    ),
                     content=content,
                     metadata=metadata,
                 )

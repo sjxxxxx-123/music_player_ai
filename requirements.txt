@@ -14,7 +14,9 @@ PyYAML==6.0.2
 fastapi==0.115.0
 pandas==2.2.3          # 适配 Python 3.13
 passlib==1.7.4
+bcrypt==4.0.1         # 与 passlib 1.7.4 兼容，避免登录时 bcrypt backend 检测异常
 pydantic==2.9.2
 redis==5.2.1
 sqlalchemy==2.0.36
+PyMySQL==1.1.1
 uvicorn==0.30.6

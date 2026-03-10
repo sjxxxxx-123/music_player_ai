@@ -19,6 +19,7 @@ load_dotenv(BASE_DIR / ".env")
 class AppSettings(BaseModel):
     name: str = "AI Knowledge Base Platform"
     version: str = "0.1.0"
+    external_prefix_aliases: list[str] = Field(default_factory=list)
 
 
 class DatabaseSettings(BaseModel):
@@ -44,6 +45,10 @@ class VectorDBSettings(BaseModel):
 
 class ChatSettings(BaseModel):
     default_model: str = "qwen-3.5-plus"
+    routing_model: str = "qwen-turbo"
+    tool_call_model: str = "qwen-turbo"
+    pandas_generation_model: str = "qwen-max"
+    tools_registry_file: str = "./data/tools/tools.yaml"
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     score_threshold: float = Field(default=0.55, ge=0.0)
     sse_chunk_size: int = Field(default=40, ge=1)

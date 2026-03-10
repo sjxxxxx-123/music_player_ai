@@ -6,8 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from app.core.config import settings
+from app.services.chat.llm_gateway import llm_gateway
+
 IntentLabel = Literal[
     "knowledge_query",
+    "tool_use",
     "pandas_analyzer",
     "general_chat",
     "knowledge_base_management",
@@ -37,6 +41,10 @@ class IntentRecognizer:
 
     def recognize(self, *, question: str, has_kb: bool, has_dataset: bool) -> IntentResult:
         question_lc = question.lower()
+
+        llm_result = self._llm_route(question=question, has_kb=has_kb, has_dataset=has_dataset)
+        if llm_result is not None:
+            return llm_result
 
         # 1) Optional sklearn inference.
         if self._model is not None:
@@ -76,6 +84,19 @@ class IntentRecognizer:
             "权限",
         ]
         pandas_keywords = ["统计", "均值", "分组", "group by", "count", "mean", "sum", "同比", "环比"]
+        tool_keywords = [
+            "工具",
+            "调用",
+            "执行",
+            "运行",
+            "代码",
+            "python",
+            "pandas",
+            "分析数据",
+            "图表",
+            "plot",
+            "chart",
+        ]
 
         if any(k in question_lc for k in [kw.lower() for kw in kb_manage_keywords]):
             return IntentResult(intent="knowledge_base_management", confidence=0.95, source="rule")
@@ -86,15 +107,59 @@ class IntentRecognizer:
         if has_dataset and any(k in question_lc for k in [kw.lower() for kw in pandas_keywords]):
             return IntentResult(intent="pandas_analyzer", confidence=0.88, source="rule")
 
+        if any(k in question_lc for k in [kw.lower() for kw in tool_keywords]):
+            return IntentResult(intent="tool_use", confidence=0.86, source="rule")
+
         if has_kb:
             return IntentResult(intent="knowledge_query", confidence=0.8, source="rule")
 
         return IntentResult(intent="general_chat", confidence=0.75, source="rule")
 
+    def _llm_route(self, *, question: str, has_kb: bool, has_dataset: bool) -> IntentResult | None:
+        if not llm_gateway.enabled:
+            return None
+
+        prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "你是意图路由器。"
+                    "只能输出一个标签，不要解释：knowledge_query、tool_use、general_chat、"
+                    "knowledge_base_management、system_help、pandas_analyzer。"
+                    f"可用条件：has_kb={has_kb}, has_dataset={has_dataset}。"
+                    "如果用户提到运行分析/执行工具/代码，优先 tool_use；"
+                    "如果是知识检索问答优先 knowledge_query。"
+                ),
+            },
+            {"role": "user", "content": question},
+        ]
+        label = llm_gateway.generate(
+            prompt,
+            model=settings.chat.routing_model,
+            temperature=0,
+        ).strip().lower()
+
+        if not label or label.startswith("当前未配置外部 llm"):
+            return None
+
+        for candidate in [
+            "knowledge_query",
+            "tool_use",
+            "general_chat",
+            "knowledge_base_management",
+            "system_help",
+            "pandas_analyzer",
+        ]:
+            if candidate in label:
+                intent = self._normalize_label(candidate, has_kb=has_kb, has_dataset=has_dataset)
+                return IntentResult(intent=intent, confidence=0.9, source="llm")
+        return None
+
     def _normalize_label(self, label: str, *, has_kb: bool, has_dataset: bool) -> IntentLabel:
         value = label.strip().lower()
         if value not in {
             "knowledge_query",
+            "tool_use",
             "pandas_analyzer",
             "general_chat",
             "knowledge_base_management",

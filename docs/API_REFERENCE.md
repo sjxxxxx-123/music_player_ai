@@ -12,6 +12,31 @@
 d:/桌面/code/music_player_ai_python/.venv/Scripts/python.exe scripts/generate_api_docs.py
 ```
 
+## 基础地址说明
+
+- 文档示例默认直连后端：`http://127.0.0.1:8000`
+- 若通过网关并暴露前缀 `/ai-api`，外部访问通常是：`http://<gateway-host>/ai-api`
+- 服务已内置兼容别名（`app.external_prefix_aliases`），默认包含 `/ai-api`。
+  在未配置网关改写时，也可直接访问 `/ai-api/api/v1/*` 与 `/ai-api/chat/*`。
+
+常见两种网关转发方式：
+
+1. 网关会去掉前缀再转发到后端（推荐）
+
+- 外部调用：`POST http://<gateway-host>/ai-api/api/v1/chat/completions`
+- 后端实际收到：`POST /api/v1/chat/completions`
+
+2. 网关不去掉前缀，原样转发
+
+- 后端会收到：`POST /ai-api/api/v1/chat/completions`
+- 当前服务未注册 `/ai-api/*` 路径，会返回 `404`
+- 需要在网关侧增加 `StripPrefix/Rewrite` 规则，或统一改为去前缀转发
+
+排查提示：
+
+- FastAPI 的 404 一般是 `{"detail":"Not Found"}`
+- 若返回类似 `timestamp/status/error/path` 的结构，通常是网关或其他上游服务返回，而不是本服务
+
 ---
 
 ## `POST /api/v1/auth/login`
@@ -103,6 +128,11 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
 - `enable_followup_guidance`: 是否在答案末尾自动追加 2-3 条追问引导。
 - `score_threshold`: 相似度阈值，低于该阈值的片段不返回。
 
+模块五扩展参数：
+
+- `tools`: OpenAI 风格工具定义数组（`type=function`，携带 `name/description/parameters`）。
+- `tool_choice`: 工具选择策略（`auto/none/required` 或指定工具对象）。
+
 模块二关键响应字段：
 
 - `recognized_intent`: 意图识别结果（如 `knowledge_query/system_help/knowledge_base_management`）。
@@ -115,6 +145,12 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
 
 - `citations`: 结构化引用信息列表（含来源标签、文档ID、预览链接）。
 - `choices[0].message.content`: Markdown 格式答案（包含拼接结果、引用标注、追问引导）。
+
+模块五关键响应字段：
+
+- `choices[0].message.tool_calls`: 工具调用对象数组（OpenAI 兼容）。
+- `choices[0].finish_reason`: 可能为 `stop` 或 `tool_calls`。
+- `sources[].source_location`: 溯源位置（文件名/URL/预览链接）。
 
 模块四关键行为：
 
@@ -423,3 +459,48 @@ curl -X POST "http://127.0.0.1:8000/v1/chat/completions" \
     "stream": false
   }'
 ```
+
+## `POST /chat/completions`
+- 名称: `Unified Chat Completions`
+- 说明: 模块五统一入口（OpenAI 风格，支持智能路由、工具调用、流式响应）。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 401, 422`
+
+调用示例（工具调用）：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/chat/completions" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen-3.5-plus",
+    "messages": [{"role": "user", "content": "请调用工具 order_lookup 查询订单A1001状态"}],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "order_lookup",
+          "description": "查询订单状态",
+          "parameters": {
+            "type": "object",
+            "properties": {"order_id": {"type": "string"}},
+            "required": ["order_id"]
+          }
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "stream": false
+  }'
+```
+
+会话持久化说明（模块五 INT-005）：
+
+- `memory.backend=memory`：默认内存会话。
+- `memory.backend=redis`：Redis 持久化会话（需配置 `memory.redis_url`）。
+- `memory.backend=sql`：SQL 持久化会话（跟随 `database.url`，可切换 MySQL）。
+
+工具注册说明（模块五 INT-003）：
+
+- 默认从 `data/tools/tools.yaml` 读取工具定义。
+- 开发者仅需声明 `name`、`description`、`args_schema(parameters)` 即可注册。

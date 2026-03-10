@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+from uuid import uuid4
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -14,9 +16,11 @@ from app.services.chat.llm_gateway import llm_gateway
 from app.services.chat.pandas_sandbox import SandboxError, run_pandas_code
 from app.services.chat.query_optimizer import rewrite_query
 from app.services.chat.retriever import retrieve_knowledge_sources
+from app.services.chat.tool_registry import ToolExecutionError, parse_tool_arguments, tool_registry
 
 Intent = Literal[
     "knowledge_query",
+    "tool_use",
     "pandas_analyzer",
     "general_chat",
     "knowledge_base_management",
@@ -42,10 +46,13 @@ class AgentState(TypedDict):
     enable_question_rewrite: bool
     enable_llm_enhancement: bool
     enable_followup_guidance: bool
+    request_tools: list[dict] | None
+    tool_choice: str | dict | None
 
     intent: Intent
     recognized_intent: str
     rewritten_query: str
+    tool_calls: list[dict]
     citations: list[CitationItem]
     sources: list[SourceItem]
     answer_markdown: str
@@ -204,19 +211,178 @@ def _build_followups(
     return fallback[:3]
 
 
+def _resolve_openai_tools(state: AgentState) -> list[dict]:
+    runtime_tools = state.get("request_tools")
+    if isinstance(runtime_tools, list) and runtime_tools:
+        return runtime_tools
+    return tool_registry.to_openai_tools()
+
+
+def _extract_tool_name(tool_choice: str | dict | None) -> str | None:
+    if isinstance(tool_choice, str):
+        value = tool_choice.strip()
+        if value and value not in {"auto", "none", "required"}:
+            return value
+        return None
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return None
+
+
+def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, dict]:
+    explicit = _extract_tool_name(state.get("tool_choice"))
+    question = state["corrected_question"]
+    dataset_ref = state.get("dataset_ref")
+
+    if explicit:
+        args = {"question": question}
+        if dataset_ref:
+            args["dataset_ref"] = dataset_ref
+        return explicit, args
+
+    if isinstance(state.get("tool_choice"), str) and str(state.get("tool_choice")).strip().lower() == "none":
+        return None, {}
+
+    tool_names = {
+        (item.get("function", {}).get("name") if isinstance(item.get("function"), dict) else None)
+        for item in tools
+    }
+    normalized_names = [name for name in tool_names if isinstance(name, str) and name]
+    lowered = question.lower()
+
+    # Respect required selection by choosing the first declared tool.
+    choice_raw = state.get("tool_choice")
+    if isinstance(choice_raw, str) and choice_raw.strip().lower() == "required" and normalized_names:
+        picked = normalized_names[0]
+        args = {"question": question}
+        if dataset_ref:
+            args["dataset_ref"] = dataset_ref
+        return picked, args
+
+    # If user explicitly mentions a tool name, route to it directly.
+    for name in normalized_names:
+        if name.lower() in lowered:
+            args = {"question": question}
+            if dataset_ref:
+                args["dataset_ref"] = dataset_ref
+            return name, args
+
+    data_keywords = ["分析", "统计", "图表", "同比", "环比", "趋势", "pandas", "python", "执行"]
+    if dataset_ref and "pandas_analyzer" in tool_names and any(item in lowered for item in data_keywords):
+        return "pandas_analyzer", {"dataset_ref": dataset_ref, "question": question}
+
+    return None, {}
+
+
+def _llm_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, dict]:
+    if not llm_gateway.enabled:
+        return None, {}
+
+    serialized_tools = []
+    for item in tools:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        serialized_tools.append(
+            {
+                "name": fn.get("name"),
+                "description": fn.get("description"),
+                "parameters": fn.get("parameters"),
+            }
+        )
+
+    if not serialized_tools:
+        return None, {}
+
+    prompt = [
+        {
+            "role": "system",
+            "content": (
+                "你是工具路由器。根据用户意图，选择一个最合适的工具。"
+                "只输出 JSON：{\"name\":\"工具名\",\"arguments\":{...}}。"
+                "如果无需工具，输出 {\"name\":null,\"arguments\":{}}。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "question": state["corrected_question"],
+                    "dataset_ref": state.get("dataset_ref"),
+                    "tool_choice": state.get("tool_choice"),
+                    "tools": serialized_tools,
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    raw = llm_gateway.generate(prompt, model=settings.chat.tool_call_model, temperature=0).strip()
+    if not raw or raw.startswith("当前未配置外部 LLM"):
+        return None, {}
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, {}
+
+    if not isinstance(payload, dict):
+        return None, {}
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None, {}
+
+    arguments = payload.get("arguments", {})
+    if not isinstance(arguments, dict):
+        arguments = {}
+    return name.strip(), arguments
+
+
 def _intent_node(state: AgentState) -> AgentState:
     result = intent_recognizer.recognize(
         question=state["corrected_question"],
         has_kb=bool(state["knowledge_bases"]),
         has_dataset=state["dataset_ref"] is not None,
     )
-    state["intent"] = result.intent
+    resolved_intent = result.intent
+
+    # If client explicitly provides tools, bias to tool_use for deterministic
+    # OpenAI-style tool calling semantics.
+    openai_tools = _resolve_openai_tools(state)
+    if openai_tools:
+        q_lc = state["corrected_question"].lower()
+        choice = state.get("tool_choice")
+        tool_names = [
+            t.get("function", {}).get("name", "")
+            for t in openai_tools
+            if isinstance(t, dict)
+        ]
+        tool_names = [name.lower() for name in tool_names if isinstance(name, str) and name]
+        mentions_tool_name = any(name in q_lc for name in tool_names)
+
+        force_tool = False
+        if isinstance(choice, str) and choice.lower() == "required":
+            force_tool = True
+        elif isinstance(choice, dict):
+            force_tool = True
+        elif mentions_tool_name:
+            force_tool = True
+
+        if force_tool:
+            resolved_intent = "tool_use"
+
+    state["intent"] = resolved_intent
     state["recognized_intent"] = result.intent
     return state
 
 
 def _knowledge_node(state: AgentState) -> AgentState:
     question = state["corrected_question"]
+    state["tool_calls"] = []
     retrieval_query = state["user_question"]
     rewritten = rewrite_query(
         question=retrieval_query,
@@ -227,6 +393,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["rewritten_query"] = rewritten
 
     if not state["knowledge_bases"]:
+        state["tool_calls"] = []
         state["citations"] = []
         state["sources"] = []
         state["top_similarity_score"] = None
@@ -254,6 +421,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
 
     if not sources:
+        state["tool_calls"] = []
         state["citations"] = []
         state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
@@ -334,8 +502,88 @@ def _knowledge_node(state: AgentState) -> AgentState:
     return state
 
 
+def _tool_use_node(state: AgentState) -> AgentState:
+    state["citations"] = []
+    state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
+    state["rewritten_query"] = state["corrected_question"]
+
+    tools = _resolve_openai_tools(state)
+    picked_name, picked_args = _llm_pick_tool(state, tools)
+    if not picked_name:
+        picked_name, picked_args = _rule_pick_tool(state, tools)
+
+    if not picked_name:
+        state["tool_calls"] = []
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 工具路由\n未匹配到可执行工具，已回退到通用对话流程。",
+            (
+                ["你希望我调用哪个工具？", "是否需要我改为知识库检索？", "是否传入 dataset_ref 执行数据分析？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        state["intent"] = "general_chat"
+        return _general_node(state)
+
+    tool_call = {
+        "id": f"call_{uuid4().hex[:12]}",
+        "type": "function",
+        "function": {
+            "name": picked_name,
+            "arguments": json.dumps(picked_args, ensure_ascii=False),
+        },
+    }
+    state["tool_calls"] = [tool_call]
+
+    if not tool_registry.has_tool(picked_name):
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 工具调用规划\n"
+            f"已生成工具调用：`{picked_name}`，但该工具未在平台注册中心中找到可执行定义。\n"
+            "请注册该工具或由业务后端接管执行。",
+            (
+                ["请展示这次 tool_calls JSON", "如何注册新工具到 tools.yaml？", "可以改用 pandas_analyzer 吗？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
+
+    try:
+        execution = tool_registry.execute(
+            name=picked_name,
+            arguments=parse_tool_arguments(tool_call["function"]["arguments"]),
+            question=state["corrected_question"],
+            dataset_ref=state.get("dataset_ref"),
+            model=state["model"],
+            temperature=state["temperature"],
+        )
+        answer = execution.get("output_markdown") or "## 工具执行结果\n执行完成。"
+        state["answer_markdown"] = _build_markdown_with_followups(
+            str(answer),
+            (
+                ["能解释这个结果的业务含义吗？", "是否需要继续生成图表建议？", "可以把执行参数导出吗？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+    except ToolExecutionError as exc:
+        state["answer_markdown"] = _build_markdown_with_followups(
+            f"## 工具执行失败\n{exc}",
+            (
+                ["请检查工具参数是否完整", "是否切换到知识库问答模式？", "请展示推荐的请求参数模板"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+
+    return state
+
+
 def _pandas_node(state: AgentState) -> AgentState:
     question = state["corrected_question"]
+    state["tool_calls"] = []
     dataset_ref = state["dataset_ref"]
     if not dataset_ref:
         state["citations"] = []
@@ -414,6 +662,7 @@ def _pandas_node(state: AgentState) -> AgentState:
 
 
 def _knowledge_base_management_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
     state["citations"] = []
     state["sources"] = []
     state["top_similarity_score"] = None
@@ -440,6 +689,7 @@ def _knowledge_base_management_node(state: AgentState) -> AgentState:
 
 
 def _system_help_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
     state["citations"] = []
     state["sources"] = []
     state["top_similarity_score"] = None
@@ -468,6 +718,7 @@ def _system_help_node(state: AgentState) -> AgentState:
 
 
 def _general_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
     prompt = [
         {
             "role": "system",
@@ -503,6 +754,7 @@ def build_chat_graph():
     graph = StateGraph(AgentState)
     graph.add_node("intent_router", _intent_node)
     graph.add_node("knowledge_query", _knowledge_node)
+    graph.add_node("tool_use", _tool_use_node)
     graph.add_node("pandas_analyzer", _pandas_node)
     graph.add_node("knowledge_base_management", _knowledge_base_management_node)
     graph.add_node("system_help", _system_help_node)
@@ -514,6 +766,7 @@ def build_chat_graph():
         _route,
         {
             "knowledge_query": "knowledge_query",
+            "tool_use": "tool_use",
             "pandas_analyzer": "pandas_analyzer",
             "knowledge_base_management": "knowledge_base_management",
             "system_help": "system_help",
@@ -521,6 +774,7 @@ def build_chat_graph():
         },
     )
     graph.add_edge("knowledge_query", END)
+    graph.add_edge("tool_use", END)
     graph.add_edge("pandas_analyzer", END)
     graph.add_edge("knowledge_base_management", END)
     graph.add_edge("system_help", END)

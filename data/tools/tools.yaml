@@ -1,0 +1,15 @@
+tools:
+  - name: pandas_analyzer
+    description: 运行时数据分析工具。输入数据集引用和分析目标，返回表格、摘要或可视化建议。
+    args_schema:
+      type: object
+      properties:
+        dataset_ref:
+          type: string
+          description: 数据集文件引用（如 sales_2025.csv）
+        question:
+          type: string
+          description: 自然语言分析目标
+      required:
+        - dataset_ref
+        - question

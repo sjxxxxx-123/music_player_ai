@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     content: str = Field(min_length=1)
     name: str | None = None
 
@@ -15,6 +15,7 @@ class ChatMessage(BaseModel):
 class SourceItem(BaseModel):
     id: str
     score: float
+    source_location: str | None = None
     content: str
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -85,6 +86,14 @@ class ChatCompletionRequest(BaseModel):
         default=True,
         description="是否在答案末尾附加追问引导问题",
     )
+    tools: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="OpenAI tool definitions",
+    )
+    tool_choice: str | dict[str, Any] | None = Field(
+        default=None,
+        description="OpenAI tool_choice",
+    )
     max_rounds: int | None = Field(default=None, ge=1, le=100)
     image_ocr_text: str | None = None
     audio_asr_text: str | None = None
@@ -92,13 +101,14 @@ class ChatCompletionRequest(BaseModel):
 
 class ChatChoiceMessage(BaseModel):
     role: Literal["assistant"] = "assistant"
-    content: str
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class ChatCompletionChoice(BaseModel):
     index: int = 0
     message: ChatChoiceMessage
-    finish_reason: Literal["stop"] = "stop"
+    finish_reason: Literal["stop", "tool_calls"] = "stop"
 
 
 class ChatCompletionResponse(BaseModel):
@@ -111,6 +121,7 @@ class ChatCompletionResponse(BaseModel):
     conversation_id: str
     route: Literal[
         "knowledge_query",
+        "tool_use",
         "pandas_analyzer",
         "general_chat",
         "knowledge_base_management",
