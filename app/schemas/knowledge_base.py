@@ -21,3 +21,12 @@ class KnowledgeBaseRead(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class DocumentPreviewResponse(BaseModel):
+    document_id: int
+    knowledge_base_id: int
+    title: str
+    file_path: str
+    preview_text: str | None = None
+    preview_url: str

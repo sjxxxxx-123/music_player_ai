@@ -1,12 +1,14 @@
 from uuid import uuid4
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.chroma import get_chroma_client
 from app.core.config import settings
+from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
-from app.models.user import UserRole
+from app.models.user import User, UserRole
 from app.schemas.knowledge_base import KnowledgeBaseCreate
 
 
@@ -38,3 +40,33 @@ def list_knowledge_bases(db: Session, current_user_id: int, current_role: UserRo
     if current_role != UserRole.admin:
         statement = statement.where(KnowledgeBase.owner_id == current_user_id)
     return list(db.scalars(statement).all())
+
+
+def get_document_for_user(db: Session, current_user: User, document_id: int) -> Document | None:
+    statement = (
+        select(Document)
+        .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
+        .where(Document.id == document_id)
+    )
+    if current_user.role != UserRole.admin:
+        statement = statement.where(KnowledgeBase.owner_id == current_user.id)
+    return db.scalar(statement)
+
+
+def build_document_preview_text(document: Document, max_chars: int = 4000) -> str | None:
+    path = Path(document.file_path)
+    if not path.exists() or not path.is_file():
+        return None
+
+    if path.suffix.lower() not in {".txt", ".md", ".csv", ".json", ".log", ".py", ".yaml", ".yml"}:
+        return "当前文件类型暂不支持文本预览，请下载后查看原文档。"
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return "文档读取失败，暂时无法预览。"
+
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n...（预览已截断）"

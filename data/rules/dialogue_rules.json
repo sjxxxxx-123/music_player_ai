@@ -1,0 +1,95 @@
+{
+  "rules": [
+    {
+      "id": "help-mask",
+      "keywords": [
+        "掩码测试"
+      ],
+      "response": "这是违规词输出示例",
+      "priority": 20,
+      "enabled": false,
+      "match": "any"
+    },
+    {
+      "id": "system-help",
+      "keywords": [
+        "系统帮助",
+        "怎么用",
+        "使用指南"
+      ],
+      "response": "系统使用指南：\n1. 登录获取 Token（/api/v1/auth/login）；\n2. 调用 /api/v1/chat/completions 发起问答；\n3. 可通过 knowledge_base_ids 指定知识库；\n4. 通过 conversations 接口管理历史。",
+      "priority": 120,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "system-version",
+      "keywords": [
+        "版本",
+        "version"
+      ],
+      "response": "当前系统版本：0.1.0。",
+      "priority": 110,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "kb-create-guide",
+      "keywords": [
+        "创建知识库",
+        "新建知识库"
+      ],
+      "response": "创建知识库请调用 POST /api/v1/knowledge-bases/，必要参数：name、description（可选）、embedding_model_name（可选）。",
+      "priority": 100,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "doc-upload-guide",
+      "keywords": [
+        "上传文档",
+        "导入文档"
+      ],
+      "response": "文档上传建议流程：\n1. 先创建知识库；\n2. 将文档写入向量库并关联 document_id；\n3. 再通过 /api/v1/chat/completions 进行检索问答。",
+      "priority": 95,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "conversation-manage-guide",
+      "keywords": [
+        "清空会话",
+        "回滚会话",
+        "上下文轮数"
+      ],
+      "response": "会话管理接口：\n- 清空：POST /api/v1/chat/conversations/{conversation_id}/clear\n- 回滚：POST /api/v1/chat/conversations/{conversation_id}/rollback\n- 轮数设置：POST /api/v1/chat/conversations/{conversation_id}/settings",
+      "priority": 90,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "asr-guide",
+      "keywords": [
+        "语音转文字",
+        "ASR",
+        "转写"
+      ],
+      "response": "语音转写接口：POST /api/v1/chat/asr/transcribe，支持 multipart 上传 file，并可选 language=zh/en。",
+      "priority": 85,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "citation-preview-guide",
+      "keywords": [
+        "引用预览",
+        "查看来源",
+        "文档预览"
+      ],
+      "response": "引用预览接口：GET /api/v1/knowledge-bases/documents/{document_id}/preview。若返回 404，请先确认文档已入库并关联 document_id。",
+      "priority": 80,
+      "enabled": true,
+      "match": "any"
+    }
+  ]
+}

@@ -28,6 +28,26 @@ chat:
     - 请概述当前知识库的核心主题。
     - 葡萄的主要品种有哪些？
 
+dialogue:
+  kb_fallback_message: 未在知识库中找到相关答案，请换个问题试试。
+  sensitive_words_enabled: true
+  sensitive_words_replacement: "*"
+  sensitive_words_file: ./data/rules/sensitive_words.txt
+  keyword_rules_enabled: true
+  keyword_rules_file: ./data/rules/dialogue_rules.json
+  refusal_enabled: true
+  refusal_config_file: ./data/rules/refusal_config.json
+  refusal_keywords:
+    - 政治敏感
+    - 仇恨
+    - 暴力
+    - 色情
+    - 恶意攻击
+    - 辱骂
+    - 外挂
+    - 刷单
+  refusal_message: 该问题不在可回答范围内，请咨询平台业务相关内容。
+
 memory:
   backend: memory
   redis_url: redis://localhost:6379/0

@@ -57,6 +57,30 @@ class ChatSettings(BaseModel):
     )
 
 
+class DialogueSettings(BaseModel):
+    kb_fallback_message: str = "未在知识库中找到相关答案，请换个问题试试。"
+    sensitive_words_enabled: bool = True
+    sensitive_words_replacement: str = "*"
+    sensitive_words_file: str = "./data/rules/sensitive_words.txt"
+    keyword_rules_enabled: bool = True
+    keyword_rules_file: str = "./data/rules/dialogue_rules.json"
+    refusal_enabled: bool = True
+    refusal_config_file: str = "./data/rules/refusal_config.json"
+    refusal_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "政治敏感",
+            "仇恨",
+            "暴力",
+            "色情",
+            "恶意攻击",
+            "辱骂",
+            "外挂",
+            "刷单",
+        ]
+    )
+    refusal_message: str = "该问题不在可回答范围内，请咨询平台业务相关内容。"
+
+
 class MemorySettings(BaseModel):
     backend: str = "memory"
     redis_url: str | None = None
@@ -91,6 +115,7 @@ class Settings(BaseModel):
     models: ModelSettings
     vector_db: VectorDBSettings
     chat: ChatSettings = Field(default_factory=ChatSettings)
+    dialogue: DialogueSettings = Field(default_factory=DialogueSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     pandas_analyzer: PandasAnalyzerSettings = Field(default_factory=PandasAnalyzerSettings)
     asr: ASRSettings = Field(default_factory=ASRSettings)

@@ -10,10 +10,11 @@ from fastapi import HTTPException, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_roles
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import User
+from app.models.user import UserRole
 from app.schemas.asr import ASRTranscribeResponse
 from app.schemas.chat import (
     ChatChoiceMessage,
@@ -25,6 +26,11 @@ from app.schemas.chat import (
     ConversationRollbackRequest,
     QuickAskRequest,
     QuickQuestionsResponse,
+    DialogueRulesResponse,
+    DialogueRulesUpdateRequest,
+    RefusalConfigResponse,
+    SensitiveWordsResponse,
+    SensitiveWordsUpdateRequest,
 )
 from app.services.chat import (
     clear_conversation_context,
@@ -34,6 +40,7 @@ from app.services.chat import (
     rollback_conversation_context,
     set_conversation_max_rounds,
 )
+from app.services.chat.dialogue_rules import dialogue_rule_engine
 from app.services.asr import ASRServiceError, transcribe_audio
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -53,6 +60,11 @@ def _stream_openai_chunks(
     route: str,
     conversation_id: str,
     sources: list[dict],
+    recognized_intent: str | None,
+    rewritten_query: str | None,
+    corrected_question: str | None,
+    searched_knowledge_base_ids: list[int],
+    citations: list[dict],
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -80,7 +92,12 @@ def _stream_openai_chunks(
         "model": model,
         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
         "route": route,
+        "recognized_intent": recognized_intent,
         "conversation_id": conversation_id,
+        "rewritten_query": rewritten_query,
+        "corrected_question": corrected_question,
+        "searched_knowledge_base_ids": searched_knowledge_base_ids,
+        "citations": citations,
         "sources": sources,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
@@ -108,6 +125,11 @@ def chat_completions(
             route=result["route"],
             conversation_id=result["conversation_id"],
             sources=result["sources"],
+            recognized_intent=result.get("recognized_intent"),
+            rewritten_query=result.get("rewritten_query"),
+            corrected_question=result.get("corrected_question"),
+            searched_knowledge_base_ids=result.get("searched_knowledge_base_ids", []),
+            citations=result.get("citations", []),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
 
@@ -122,6 +144,11 @@ def chat_completions(
         ],
         conversation_id=result["conversation_id"],
         route=result["route"],
+        recognized_intent=result.get("recognized_intent"),
+        corrected_question=result.get("corrected_question"),
+        rewritten_query=result.get("rewritten_query"),
+        searched_knowledge_base_ids=result.get("searched_knowledge_base_ids", []),
+        citations=result.get("citations", []),
         sources=result["sources"],
         top_similarity_score=result.get("top_similarity_score"),
     )
@@ -184,6 +211,64 @@ def quick_questions(
     return QuickQuestionsResponse(items=get_quick_questions())
 
 
+@router.get("/moderation/sensitive-words", response_model=SensitiveWordsResponse)
+def get_sensitive_words(
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> SensitiveWordsResponse:
+    _ = current_admin
+    return SensitiveWordsResponse(words=dialogue_rule_engine.get_sensitive_words())
+
+
+@router.put("/moderation/sensitive-words", response_model=SensitiveWordsResponse)
+def update_sensitive_words(
+    payload: SensitiveWordsUpdateRequest,
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> SensitiveWordsResponse:
+    _ = current_admin
+    words = dialogue_rule_engine.update_sensitive_words(payload.words)
+    return SensitiveWordsResponse(words=words)
+
+
+@router.get("/rules/keyword", response_model=DialogueRulesResponse)
+def get_keyword_rules(
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> DialogueRulesResponse:
+    _ = current_admin
+    payload = dialogue_rule_engine.get_keyword_rules_payload()
+    return DialogueRulesResponse(**payload)
+
+
+@router.put("/rules/keyword", response_model=DialogueRulesResponse)
+def update_keyword_rules(
+    payload: DialogueRulesUpdateRequest,
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> DialogueRulesResponse:
+    _ = current_admin
+    updated = dialogue_rule_engine.update_keyword_rules_payload(payload.model_dump())
+    return DialogueRulesResponse(**updated)
+
+
+@router.get("/rules/refusal", response_model=RefusalConfigResponse)
+def get_refusal_config(
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> RefusalConfigResponse:
+    _ = current_admin
+    return RefusalConfigResponse(**dialogue_rule_engine.get_refusal_config())
+
+
+@router.put("/rules/refusal", response_model=RefusalConfigResponse)
+def update_refusal_config(
+    payload: RefusalConfigResponse,
+    current_admin: User = Depends(require_roles([UserRole.admin])),
+) -> RefusalConfigResponse:
+    _ = current_admin
+    try:
+        updated = dialogue_rule_engine.update_refusal_config(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return RefusalConfigResponse(**updated)
+
+
 @router.post("/quick-ask", response_model=ChatCompletionResponse)
 def quick_ask(
     payload: QuickAskRequest,
@@ -198,6 +283,14 @@ def quick_ask(
             stream=payload.stream,
             conversation_id=payload.conversation_id,
             knowledge_base_id=payload.knowledge_base_id,
+            knowledge_base_ids=payload.knowledge_base_ids,
+            retrieval_filter=payload.retrieval_filter,
+            top_k=payload.top_k,
+            score_threshold=payload.score_threshold,
+            enable_semantic_correction=payload.enable_semantic_correction,
+            enable_question_rewrite=payload.enable_question_rewrite,
+            enable_llm_enhancement=payload.enable_llm_enhancement,
+            enable_followup_guidance=payload.enable_followup_guidance,
         ),
     )
 
@@ -214,6 +307,11 @@ def quick_ask(
         ],
         conversation_id=completion["conversation_id"],
         route=completion["route"],
+        recognized_intent=completion.get("recognized_intent"),
+        corrected_question=completion.get("corrected_question"),
+        rewritten_query=completion.get("rewritten_query"),
+        searched_knowledge_base_ids=completion.get("searched_knowledge_base_ids", []),
+        citations=completion.get("citations", []),
         sources=completion["sources"],
         top_similarity_score=completion.get("top_similarity_score"),
     )

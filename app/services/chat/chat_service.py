@@ -11,7 +11,10 @@ from app.schemas.chat import (
     QuickQuestionItem,
 )
 from app.services.chat.langgraph_agent import chat_graph
+from app.services.chat.dialogue_rules import dialogue_rule_engine
 from app.services.chat.memory_store import build_conversation_store
+from app.services.chat.retriever import resolve_target_knowledge_bases
+from app.services.chat.semantic_corrector import correct_semantic_errors
 
 conversation_store = build_conversation_store(
     backend=settings.memory.backend,
@@ -72,7 +75,45 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
     if payload.audio_asr_text:
         merged_question += f"\n[语音ASR文本]\n{payload.audio_asr_text}"
 
-    contextual_query = _build_contextual_query(history, merged_question, max_rounds=max_rounds)
+    input_decision = dialogue_rule_engine.process_input(merged_question)
+
+    corrected_question = input_decision.filtered_question
+    if payload.enable_semantic_correction:
+        corrected_question, _ = correct_semantic_errors(corrected_question)
+
+    if input_decision.route is not None and input_decision.answer_markdown is not None:
+        direct_answer, _ = dialogue_rule_engine.filter_text(input_decision.answer_markdown)
+        conversation_store.append_turn(
+            scoped_conversation_id,
+            user_message=ChatMessage(role="user", content=merged_question),
+            assistant_message=ChatMessage(role="assistant", content=direct_answer),
+            route=input_decision.route,
+            sources=[],
+            top_similarity_score=None,
+        )
+        return {
+            "conversation_id": conversation_id,
+            "route": input_decision.route,
+            "recognized_intent": input_decision.route,
+            "corrected_question": corrected_question,
+            "rewritten_query": corrected_question,
+            "searched_knowledge_base_ids": [],
+            "citations": [],
+            "answer_markdown": direct_answer,
+            "sources": [],
+            "top_similarity_score": None,
+            "max_rounds": max_rounds,
+        }
+
+    knowledge_bases = resolve_target_knowledge_bases(
+        db=db,
+        user_id=user_id,
+        knowledge_base_id=payload.knowledge_base_id,
+        knowledge_base_ids=payload.knowledge_base_ids,
+    )
+    selected_kb_ids = [item.id for item in knowledge_bases]
+
+    contextual_query = _build_contextual_query(history, corrected_question, max_rounds=max_rounds)
 
     state = {
         "model": payload.model,
@@ -80,8 +121,9 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
         "db": db,
         "user_question": contextual_query,
         "original_question": merged_question,
+        "corrected_question": corrected_question,
         "history": history,
-        "knowledge_base_id": payload.knowledge_base_id,
+        "knowledge_bases": knowledge_bases,
         "dataset_ref": payload.dataset_ref,
         "top_k": payload.top_k or settings.chat.retrieval_top_k,
         "score_threshold": (
@@ -89,19 +131,27 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
             if payload.score_threshold is not None
             else settings.chat.score_threshold
         ),
+        "retrieval_filter": payload.retrieval_filter,
+        "enable_question_rewrite": payload.enable_question_rewrite,
+        "enable_llm_enhancement": payload.enable_llm_enhancement,
+        "enable_followup_guidance": payload.enable_followup_guidance,
         "intent": "general_chat",
-        "rewritten_query": merged_question,
+        "recognized_intent": "general_chat",
+        "rewritten_query": corrected_question,
+        "citations": [],
         "sources": [],
         "answer_markdown": "",
         "top_similarity_score": None,
+        "searched_knowledge_base_ids": selected_kb_ids,
     }
 
     result = chat_graph.invoke(state)
+    filtered_answer, _ = dialogue_rule_engine.filter_text(result["answer_markdown"])
 
     conversation_store.append_turn(
         scoped_conversation_id,
         user_message=ChatMessage(role="user", content=merged_question),
-        assistant_message=ChatMessage(role="assistant", content=result["answer_markdown"]),
+        assistant_message=ChatMessage(role="assistant", content=filtered_answer),
         route=result["intent"],
         sources=result["sources"],
         top_similarity_score=result.get("top_similarity_score"),
@@ -110,7 +160,12 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
     return {
         "conversation_id": conversation_id,
         "route": result["intent"],
-        "answer_markdown": result["answer_markdown"],
+        "recognized_intent": result.get("recognized_intent", result["intent"]),
+        "corrected_question": corrected_question,
+        "rewritten_query": result.get("rewritten_query", corrected_question),
+        "searched_knowledge_base_ids": result.get("searched_knowledge_base_ids", selected_kb_ids),
+        "citations": [item.model_dump() for item in result.get("citations", [])],
+        "answer_markdown": filtered_answer,
         "sources": [item.model_dump() for item in result["sources"]],
         "top_similarity_score": result.get("top_similarity_score"),
         "max_rounds": max_rounds,
