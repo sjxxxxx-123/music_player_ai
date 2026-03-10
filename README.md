@@ -50,7 +50,7 @@ config/
 
 ## Chat Endpoint
 
-- Path: `POST /chat/completions` (also available at `POST /api/v1/chat/completions`)
+- Path: `POST /api/v1/chat/completions`
 - Auth: Bearer JWT (same token from `/api/v1/auth/login`)
 - Format: OpenAI-compatible `chat.completions`
 - Streaming: set `stream=true`, returns SSE (`text/event-stream`)
@@ -75,3 +75,13 @@ Environment variables (in `.env`):
 - `QWEN_API_KEY` (required)
 - `QWEN_BASE_URL` (default: `https://dashscope.aliyuncs.com/compatible-mode/v1`)
 - `QWEN_MODEL` (default: `qwen-3.5-plus`)
+
+## API Docs
+
+- API reference markdown file: `docs/API_REFERENCE.md`
+- Generate or refresh docs:
+   ```bash
+   d:/桌面/code/music_player_ai_python/.venv/Scripts/python.exe scripts/generate_api_docs.py
+   ```
+- CI guard: `.github/workflows/api-docs-sync-check.yml`
+   - If API changes but `docs/API_REFERENCE.md` is not updated, the workflow fails.

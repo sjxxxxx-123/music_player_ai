@@ -2,7 +2,6 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
-from app.api.routes.chat import router as chat_router
 from app.api.routes.qwen_proxy import router as qwen_proxy_router
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
@@ -33,5 +32,4 @@ def health() -> dict[str, str]:
 
 
 app.include_router(api_router, prefix="/api/v1")
-app.include_router(chat_router)
 app.include_router(qwen_proxy_router)

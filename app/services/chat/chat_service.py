@@ -3,7 +3,13 @@ from __future__ import annotations
 from uuid import uuid4
 
 from app.core.config import settings
-from app.schemas.chat import ChatCompletionRequest, ChatMessage
+from app.schemas.chat import (
+    ChatCompletionRequest,
+    ChatMessage,
+    ConversationHistoryResponse,
+    ConversationTurn,
+    QuickQuestionItem,
+)
 from app.services.chat.langgraph_agent import chat_graph
 from app.services.chat.memory_store import build_conversation_store
 
@@ -11,12 +17,44 @@ conversation_store = build_conversation_store(
     backend=settings.memory.backend,
     redis_url=settings.memory.redis_url,
     max_messages=settings.memory.max_messages,
+    max_rounds=settings.chat.max_context_rounds,
 )
+
+
+def _scoped_conversation_id(user_id: int, conversation_id: str) -> str:
+    return f"{user_id}:{conversation_id}"
+
+
+def _build_contextual_query(history: list[ChatMessage], question: str, max_rounds: int) -> str:
+    if not history:
+        return question
+
+    context_messages = history[-(max_rounds * 2) :]
+    context_lines: list[str] = []
+    for message in context_messages:
+        if message.role not in {"user", "assistant"}:
+            continue
+        speaker = "用户" if message.role == "user" else "助手"
+        context_lines.append(f"{speaker}: {message.content}")
+
+    if not context_lines:
+        return question
+
+    return (
+        "请结合以下最近对话上下文理解当前问题中的指代关系并执行检索。\n"
+        + "\n".join(context_lines)
+        + f"\n当前问题: {question}"
+    )
 
 
 def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> dict:
     conversation_id = payload.conversation_id or uuid4().hex
-    scoped_conversation_id = f"{user_id}:{conversation_id}"
+    scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+
+    if payload.max_rounds is not None:
+        conversation_store.set_max_rounds(scoped_conversation_id, payload.max_rounds)
+
+    max_rounds = conversation_store.get_max_rounds(scoped_conversation_id)
     history = conversation_store.get_history(scoped_conversation_id)
 
     latest_user = None
@@ -28,11 +66,20 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
     if latest_user is None:
         latest_user = payload.messages[-1]
 
+    merged_question = latest_user.content
+    if payload.image_ocr_text:
+        merged_question += f"\n[图片OCR文本]\n{payload.image_ocr_text}"
+    if payload.audio_asr_text:
+        merged_question += f"\n[语音ASR文本]\n{payload.audio_asr_text}"
+
+    contextual_query = _build_contextual_query(history, merged_question, max_rounds=max_rounds)
+
     state = {
         "model": payload.model,
         "temperature": payload.temperature,
         "db": db,
-        "user_question": latest_user.content,
+        "user_question": contextual_query,
+        "original_question": merged_question,
         "history": history,
         "knowledge_base_id": payload.knowledge_base_id,
         "dataset_ref": payload.dataset_ref,
@@ -43,17 +90,21 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
             else settings.chat.score_threshold
         ),
         "intent": "general_chat",
-        "rewritten_query": latest_user.content,
+        "rewritten_query": merged_question,
         "sources": [],
         "answer_markdown": "",
+        "top_similarity_score": None,
     }
 
     result = chat_graph.invoke(state)
 
-    conversation_store.append_message(scoped_conversation_id, ChatMessage(role="user", content=latest_user.content))
-    conversation_store.append_message(
+    conversation_store.append_turn(
         scoped_conversation_id,
-        ChatMessage(role="assistant", content=result["answer_markdown"]),
+        user_message=ChatMessage(role="user", content=merged_question),
+        assistant_message=ChatMessage(role="assistant", content=result["answer_markdown"]),
+        route=result["intent"],
+        sources=result["sources"],
+        top_similarity_score=result.get("top_similarity_score"),
     )
 
     return {
@@ -61,4 +112,48 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
         "route": result["intent"],
         "answer_markdown": result["answer_markdown"],
         "sources": [item.model_dump() for item in result["sources"]],
+        "top_similarity_score": result.get("top_similarity_score"),
+        "max_rounds": max_rounds,
     }
+
+
+def get_conversation_history(user_id: int, conversation_id: str) -> ConversationHistoryResponse:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    turns = conversation_store.get_turns(scoped)
+    return ConversationHistoryResponse(
+        conversation_id=conversation_id,
+        max_rounds=conversation_store.get_max_rounds(scoped),
+        turns=[
+            ConversationTurn(
+                turn_id=turn.turn_id,
+                user_message=turn.user_message.content,
+                assistant_message=turn.assistant_message.content,
+                route=turn.route,
+                sources=turn.sources,
+                top_similarity_score=turn.top_similarity_score,
+                created_at=turn.created_at,
+            )
+            for turn in turns
+        ],
+    )
+
+
+def clear_conversation_context(user_id: int, conversation_id: str) -> dict[str, str]:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    conversation_store.clear_conversation(scoped)
+    return {"message": "Conversation context cleared."}
+
+
+def rollback_conversation_context(user_id: int, conversation_id: str, turn_id: str) -> bool:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    return conversation_store.rollback_to_turn(scoped, turn_id)
+
+
+def set_conversation_max_rounds(user_id: int, conversation_id: str, max_rounds: int) -> int:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    conversation_store.set_max_rounds(scoped, max_rounds)
+    return conversation_store.get_max_rounds(scoped)
+
+
+def get_quick_questions() -> list[QuickQuestionItem]:
+    return [QuickQuestionItem(id=f"q{idx + 1}", question=item) for idx, item in enumerate(settings.chat.quick_questions)]

@@ -47,6 +47,14 @@ class ChatSettings(BaseModel):
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     score_threshold: float = Field(default=0.55, ge=0.0)
     sse_chunk_size: int = Field(default=40, ge=1)
+    max_context_rounds: int = Field(default=10, ge=1, le=100)
+    quick_questions: list[str] = Field(
+        default_factory=lambda: [
+            "知识库中有多少份文档？",
+            "请概述当前知识库的核心主题。",
+            "葡萄的主要品种有哪些？",
+        ]
+    )
 
 
 class MemorySettings(BaseModel):
@@ -58,6 +66,11 @@ class MemorySettings(BaseModel):
 class PandasAnalyzerSettings(BaseModel):
     dataset_root_path: str = "./data/datasets"
     execution_timeout_seconds: int = Field(default=12, ge=1, le=120)
+
+
+class ASRSettings(BaseModel):
+    model: str = "whisper-1"
+    max_audio_size_mb: int = Field(default=20, ge=1, le=200)
 
 
 class UploadSettings(BaseModel):
@@ -80,6 +93,7 @@ class Settings(BaseModel):
     chat: ChatSettings = Field(default_factory=ChatSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     pandas_analyzer: PandasAnalyzerSettings = Field(default_factory=PandasAnalyzerSettings)
+    asr: ASRSettings = Field(default_factory=ASRSettings)
     upload: UploadSettings
     cors: CORSSettings
 

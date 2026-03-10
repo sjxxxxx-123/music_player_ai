@@ -20,6 +20,7 @@ class AgentState(TypedDict):
     db: Session
 
     user_question: str
+    original_question: str
     history: list[ChatMessage]
 
     knowledge_base_id: int | None
@@ -31,6 +32,7 @@ class AgentState(TypedDict):
     rewritten_query: str
     sources: list[SourceItem]
     answer_markdown: str
+    top_similarity_score: float | None
 
 
 def _classify_intent(question: str, has_kb: bool, has_dataset: bool, model: str) -> Intent:
@@ -82,7 +84,7 @@ def _build_markdown_with_followups(answer: str, followups: list[str]) -> str:
 
 def _intent_node(state: AgentState) -> AgentState:
     state["intent"] = _classify_intent(
-        state["user_question"],
+        state["original_question"],
         has_kb=state["knowledge_base_id"] is not None,
         has_dataset=state["dataset_ref"] is not None,
         model=state["model"],
@@ -91,12 +93,14 @@ def _intent_node(state: AgentState) -> AgentState:
 
 
 def _knowledge_node(state: AgentState) -> AgentState:
-    question = state["user_question"]
-    rewritten = rewrite_query(question=question, model=state["model"], temperature=state["temperature"])
+    question = state["original_question"]
+    retrieval_query = state["user_question"]
+    rewritten = rewrite_query(question=retrieval_query, model=state["model"], temperature=state["temperature"])
     state["rewritten_query"] = rewritten
 
     if state["knowledge_base_id"] is None:
         state["sources"] = []
+        state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 回答\n未提供 `knowledge_base_id`，无法进行知识库检索。",
             [
@@ -115,8 +119,10 @@ def _knowledge_node(state: AgentState) -> AgentState:
         score_threshold=state["score_threshold"],
     )
     state["sources"] = sources
+    state["top_similarity_score"] = max((item.score for item in sources), default=None)
 
     if not sources:
+        state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 回答\n未检索到足够相关内容，请尝试换一种问法或降低阈值。",
             [
@@ -150,20 +156,38 @@ def _knowledge_node(state: AgentState) -> AgentState:
     ]
     answer = llm_gateway.generate(answer_prompt, model=state["model"], temperature=state["temperature"])
 
+    sources_block = [
+        f"- [S{idx}] 相似度 `{source.score}`，片段ID `{source.id}`"
+        for idx, source in enumerate(sources, start=1)
+    ]
+    confidence = state["top_similarity_score"]
+    confidence_block = f"- 最高相似度: `{confidence}`" if confidence is not None else "- 最高相似度: `N/A`"
+
+    formatted_answer = (
+        "## 核心答案\n"
+        f"{answer}\n\n"
+        "## 引用来源\n"
+        + "\n".join(sources_block)
+        + "\n\n"
+        "## 相似度得分\n"
+        f"{confidence_block}"
+    )
+
     followups = [
         "这个结论的依据分别来自哪些段落？",
         "如果换一种检索阈值，结果会有什么变化？",
         "能按步骤给出可执行建议吗？",
     ]
-    state["answer_markdown"] = _build_markdown_with_followups(f"## 回答\n{answer}", followups)
+    state["answer_markdown"] = _build_markdown_with_followups(formatted_answer, followups)
     return state
 
 
 def _pandas_node(state: AgentState) -> AgentState:
-    question = state["user_question"]
+    question = state["original_question"]
     dataset_ref = state["dataset_ref"]
     if not dataset_ref:
         state["sources"] = []
+        state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 数据分析结果\n未提供 `dataset_ref`，无法执行 Pandas 分析。",
             ["如何传入 dataset_ref？", "支持哪些文件格式？", "如何查看样例分析问题？"],
@@ -219,6 +243,7 @@ def _pandas_node(state: AgentState) -> AgentState:
         )
 
     state["sources"] = []
+    state["top_similarity_score"] = None
     return state
 
 
@@ -232,7 +257,7 @@ def _general_node(state: AgentState) -> AgentState:
 
     for item in state["history"][-12:]:
         prompt.append({"role": item.role, "content": item.content})
-    prompt.append({"role": "user", "content": state["user_question"]})
+    prompt.append({"role": "user", "content": state["original_question"]})
 
     answer = llm_gateway.generate(prompt, model=state["model"], temperature=state["temperature"])
     state["answer_markdown"] = _build_markdown_with_followups(
@@ -240,6 +265,7 @@ def _general_node(state: AgentState) -> AgentState:
         ["能再给一个更简短版本吗？", "可以给我一个示例吗？", "这个方案的风险点有哪些？"],
     )
     state["sources"] = []
+    state["top_similarity_score"] = None
     return state
 
 

@@ -22,6 +22,11 @@ chat:
   retrieval_top_k: 5
   score_threshold: 0.55
   sse_chunk_size: 40
+  max_context_rounds: 10
+  quick_questions:
+    - 知识库中有多少份文档？
+    - 请概述当前知识库的核心主题。
+    - 葡萄的主要品种有哪些？
 
 memory:
   backend: memory
@@ -31,6 +36,10 @@ memory:
 pandas_analyzer:
   dataset_root_path: ./data/datasets
   execution_timeout_seconds: 12
+
+asr:
+  model: qwen3-asr-flash-2026-02-10
+  max_audio_size_mb: 7
 
 upload:
   max_file_size_mb: 20

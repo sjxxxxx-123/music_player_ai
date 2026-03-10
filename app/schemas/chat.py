@@ -29,6 +29,9 @@ class ChatCompletionRequest(BaseModel):
     dataset_ref: str | None = None
     top_k: int | None = Field(default=None, ge=1, le=20)
     score_threshold: float | None = Field(default=None, ge=0.0)
+    max_rounds: int | None = Field(default=None, ge=1, le=100)
+    image_ocr_text: str | None = None
+    audio_asr_text: str | None = None
 
 
 class ChatChoiceMessage(BaseModel):
@@ -52,3 +55,44 @@ class ChatCompletionResponse(BaseModel):
     conversation_id: str
     route: Literal["knowledge_query", "pandas_analyzer", "general_chat"]
     sources: list[SourceItem] = Field(default_factory=list)
+    top_similarity_score: float | None = None
+
+
+class ConversationTurn(BaseModel):
+    turn_id: str
+    user_message: str
+    assistant_message: str
+    route: str
+    sources: list[SourceItem] = Field(default_factory=list)
+    top_similarity_score: float | None = None
+    created_at: int
+
+
+class ConversationHistoryResponse(BaseModel):
+    conversation_id: str
+    max_rounds: int
+    turns: list[ConversationTurn] = Field(default_factory=list)
+
+
+class ConversationRollbackRequest(BaseModel):
+    turn_id: str
+
+
+class ConversationContextConfigRequest(BaseModel):
+    max_rounds: int = Field(default=10, ge=1, le=100)
+
+
+class QuickQuestionItem(BaseModel):
+    id: str
+    question: str
+
+
+class QuickQuestionsResponse(BaseModel):
+    items: list[QuickQuestionItem] = Field(default_factory=list)
+
+
+class QuickAskRequest(BaseModel):
+    question: str = Field(min_length=1)
+    conversation_id: str | None = None
+    knowledge_base_id: int | None = None
+    stream: bool = False
