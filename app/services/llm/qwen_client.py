@@ -8,6 +8,7 @@ from openai import (
     AsyncOpenAI,
     AuthenticationError,
     BadRequestError,
+    NotFoundError,
     PermissionDeniedError,
     RateLimitError,
 )
@@ -78,9 +79,17 @@ class QwenAsyncClient:
             raise LLMServiceError("请求过于频繁，请稍后再试。", status_code=429) from exc
         except BadRequestError as exc:
             message = str(exc).lower()
-            if "api key" in message or "invalid" in message:
+            if "api key" in message or "invalid_api_key" in message or "incorrect api key" in message:
                 raise LLMServiceError("API Key 无效，请检查 .env 配置。", status_code=401) from exc
             raise LLMServiceError("请求参数不合法，请检查 messages/tools 格式。", status_code=400) from exc
+        except NotFoundError as exc:
+            message = str(exc).lower()
+            if "model" in message:
+                raise LLMServiceError(
+                    "模型不存在或当前账号无权限访问，请在 .env 中更换 QWEN_MODEL。",
+                    status_code=404,
+                ) from exc
+            raise LLMServiceError("请求资源不存在，请检查接口路径与参数。", status_code=404) from exc
         except APIError as exc:
             raise LLMServiceError("模型服务暂时不可用，请稍后再试。", status_code=502) from exc
 

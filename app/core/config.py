@@ -7,7 +7,7 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config" / "config.yaml"
@@ -34,6 +34,8 @@ class SecuritySettings(BaseModel):
 class ModelSettings(BaseModel):
     model_root_path: str
     default_embedding_model: str
+
+    model_config = ConfigDict(protected_namespaces=())
 
 
 class VectorDBSettings(BaseModel):

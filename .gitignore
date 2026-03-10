@@ -1,0 +1,11 @@
+# 数据库文件
+*.db
+*.sqlite3
+*.sqlite
+
+# Python 编译缓存
+__pycache__/
+*.pyc
+
+# 环境变量（可选：如果 .env 含敏感信息，也忽略，用 .env.example 替代）
+# .env
