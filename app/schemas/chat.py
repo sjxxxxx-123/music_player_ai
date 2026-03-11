@@ -154,6 +154,7 @@ class ConversationTurn(BaseModel):
 class ConversationHistoryResponse(BaseModel):
     conversation_id: str
     max_rounds: int
+    settings: ConversationContextConfigResponse | None = None
     turns: list[ConversationTurn] = Field(default_factory=list)
 
 
@@ -162,7 +163,24 @@ class ConversationRollbackRequest(BaseModel):
 
 
 class ConversationContextConfigRequest(BaseModel):
-    max_rounds: int = Field(default=10, ge=1, le=100)
+    max_rounds: int | None = Field(default=None, ge=1, le=100)
+    max_context_tokens: int | None = Field(default=None, ge=128, le=50000)
+    top_k: int | None = Field(default=None, ge=1, le=20)
+    score_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    retrieval_timeout_seconds: int | None = Field(default=None, ge=1, le=120)
+    answer_generation_timeout_seconds: int | None = Field(default=None, ge=1, le=300)
+    max_answer_chars: int | None = Field(default=None, ge=100, le=5000)
+
+
+class ConversationContextConfigResponse(BaseModel):
+    conversation_id: str
+    max_rounds: int
+    max_context_tokens: int
+    top_k: int
+    score_threshold: float
+    retrieval_timeout_seconds: int
+    answer_generation_timeout_seconds: int
+    max_answer_chars: int
 
 
 class QuickQuestionItem(BaseModel):
@@ -218,3 +236,36 @@ class RefusalConfigResponse(BaseModel):
     enabled: bool
     keywords: list[str] = Field(default_factory=list)
     message: str
+
+
+class ConversationFeedbackRequest(BaseModel):
+    """用户反馈请求"""
+
+    conversation_id: str = Field(min_length=1)
+    message_id: str = Field(min_length=1)
+    rating: int = Field(ge=-1, le=1, description="评分：1代表赞，-1代表踩，0代表中立")
+    correction: str | None = Field(default=None, description="修正答案文本")
+    notes: str | None = Field(default=None, description="用户自由反馈")
+    relevance_score: float | None = Field(default=None, ge=0.0, le=1.0, description="相关度评分")
+    auto_regenerate: bool = Field(default=False, description="当rating=-1时，是否自动重新生成答案")
+    regenerate_timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=300,
+        description="重新生成超时时间（秒），范围1-300"
+    )
+
+
+class ConversationFeedbackResponse(BaseModel):
+    """用户反馈响应"""
+
+    id: int
+    conversation_id: str
+    message_id: str
+    rating: int
+    correction: str | None = None
+    notes: str | None = None
+    relevance_score: float | None = None
+    created_at: datetime
+    updated_at: datetime
+    regenerated_answer: str | None = Field(default=None, description="当auto_regenerate=true且rating=-1时，返回新生成的答案")

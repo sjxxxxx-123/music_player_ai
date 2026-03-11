@@ -12,7 +12,11 @@ import redis
 from sqlalchemy import delete, select
 
 from app.core.database import SessionLocal
-from app.models.conversation_memory import ConversationMemoryState, ConversationMemoryTurn
+from app.models.conversation_memory import (
+    ConversationMemoryState,
+    ConversationMemoryTurn,
+    ConversationRuntimeConfig,
+)
 from app.schemas.chat import ChatMessage, SourceItem
 
 
@@ -25,6 +29,42 @@ class ConversationTurnRecord:
     sources: list[SourceItem] = field(default_factory=list)
     top_similarity_score: float | None = None
     created_at: int = field(default_factory=lambda: int(time()))
+
+
+@dataclass
+class ConversationRuntimeConfigRecord:
+    top_k: int | None = None
+    score_threshold: float | None = None
+    retrieval_timeout_seconds: int | None = None
+    answer_generation_timeout_seconds: int | None = None
+    max_answer_chars: int | None = None
+    max_context_tokens: int | None = None
+
+
+def _estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+
+    cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = max(0, len(text) - cjk_count)
+    return cjk_count + max(1, (other + 3) // 4)
+
+
+def _estimate_turn_tokens(turn: ConversationTurnRecord) -> int:
+    return _estimate_text_tokens(turn.user_message.content) + _estimate_text_tokens(turn.assistant_message.content)
+
+
+def _trim_turns_by_token_limit(
+    turns: list[ConversationTurnRecord],
+    max_context_tokens: int | None,
+) -> list[ConversationTurnRecord]:
+    if not max_context_tokens or max_context_tokens <= 0:
+        return turns
+
+    trimmed = list(turns)
+    while len(trimmed) > 1 and sum(_estimate_turn_tokens(turn) for turn in trimmed) > max_context_tokens:
+        trimmed.pop(0)
+    return trimmed
 
 
 class ConversationStore(Protocol):
@@ -57,14 +97,28 @@ class ConversationStore(Protocol):
     def get_max_rounds(self, conversation_id: str) -> int:
         ...
 
+    def update_runtime_config(self, conversation_id: str, config: ConversationRuntimeConfigRecord) -> None:
+        ...
+
+    def get_runtime_config(self, conversation_id: str) -> ConversationRuntimeConfigRecord:
+        ...
+
 
 class InMemoryConversationStore:
-    def __init__(self, max_messages: int = 50, max_rounds: int = 10) -> None:
+    def __init__(self, max_messages: int = 50, max_rounds: int = 10, max_context_tokens: int = 3000) -> None:
         self._max_messages = max_messages
         self._default_max_rounds = max_rounds
+        self._default_max_context_tokens = max_context_tokens
         self._max_rounds: dict[str, int] = {}
+        self._runtime_config: dict[str, ConversationRuntimeConfigRecord] = {}
         self._turns: dict[str, list[ConversationTurnRecord]] = defaultdict(list)
         self._lock = Lock()
+
+    def _resolve_max_context_tokens(self, conversation_id: str) -> int:
+        config = self._runtime_config.get(conversation_id)
+        if config and config.max_context_tokens is not None:
+            return max(1, int(config.max_context_tokens))
+        return self._default_max_context_tokens
 
     def get_history(self, conversation_id: str) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
@@ -108,9 +162,16 @@ class InMemoryConversationStore:
                 keep = max(1, self._max_messages // 2)
                 self._turns[conversation_id] = self._turns[conversation_id][-keep:]
 
+            self._turns[conversation_id] = _trim_turns_by_token_limit(
+                self._turns[conversation_id],
+                self._resolve_max_context_tokens(conversation_id),
+            )
+
     def clear_conversation(self, conversation_id: str) -> None:
         with self._lock:
             self._turns.pop(conversation_id, None)
+            self._max_rounds.pop(conversation_id, None)
+            self._runtime_config.pop(conversation_id, None)
 
     def rollback_to_turn(self, conversation_id: str, turn_id: str) -> bool:
         with self._lock:
@@ -132,18 +193,46 @@ class InMemoryConversationStore:
         with self._lock:
             return self._max_rounds.get(conversation_id, self._default_max_rounds)
 
+    def update_runtime_config(self, conversation_id: str, config: ConversationRuntimeConfigRecord) -> None:
+        with self._lock:
+            current = self._runtime_config.get(conversation_id, ConversationRuntimeConfigRecord())
+            for field_name, value in config.__dict__.items():
+                if value is not None:
+                    setattr(current, field_name, value)
+            self._runtime_config[conversation_id] = current
+            if conversation_id in self._turns:
+                self._turns[conversation_id] = _trim_turns_by_token_limit(
+                    self._turns[conversation_id],
+                    self._resolve_max_context_tokens(conversation_id),
+                )
+
+    def get_runtime_config(self, conversation_id: str) -> ConversationRuntimeConfigRecord:
+        with self._lock:
+            current = self._runtime_config.get(conversation_id)
+            return ConversationRuntimeConfigRecord(**current.__dict__) if current else ConversationRuntimeConfigRecord()
+
 
 class RedisConversationStore:
-    def __init__(self, redis_url: str, max_messages: int = 50, max_rounds: int = 10) -> None:
+    def __init__(
+        self,
+        redis_url: str,
+        max_messages: int = 50,
+        max_rounds: int = 10,
+        max_context_tokens: int = 3000,
+    ) -> None:
         self._client = redis.Redis.from_url(redis_url, decode_responses=True)
         self.max_messages = max_messages
         self.default_max_rounds = max_rounds
+        self.default_max_context_tokens = max_context_tokens
 
     def _turns_key(self, conversation_id: str) -> str:
         return f"conv:{conversation_id}:turns"
 
     def _max_rounds_key(self, conversation_id: str) -> str:
         return f"conv:{conversation_id}:max_rounds"
+
+    def _config_key(self, conversation_id: str) -> str:
+        return f"conv:{conversation_id}:runtime_config"
 
     def _dump_turn(self, record: ConversationTurnRecord) -> str:
         payload = {
@@ -170,6 +259,35 @@ class RedisConversationStore:
             top_similarity_score=payload.get("top_similarity_score"),
             created_at=int(payload.get("created_at") or int(time())),
         )
+
+    def _load_runtime_config(self, conversation_id: str) -> ConversationRuntimeConfigRecord:
+        raw = self._client.get(self._config_key(conversation_id))
+        if not raw:
+            return ConversationRuntimeConfigRecord()
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return ConversationRuntimeConfigRecord()
+        return ConversationRuntimeConfigRecord(**payload)
+
+    def _dump_runtime_config(self, config: ConversationRuntimeConfigRecord) -> str:
+        return json.dumps(config.__dict__, ensure_ascii=False)
+
+    def _resolve_max_context_tokens(self, conversation_id: str) -> int:
+        config = self._load_runtime_config(conversation_id)
+        if config.max_context_tokens is not None:
+            return max(1, int(config.max_context_tokens))
+        return self.default_max_context_tokens
+
+    def _trim_turns_by_token_limit(self, conversation_id: str) -> None:
+        max_context_tokens = self._resolve_max_context_tokens(conversation_id)
+        rows = self.get_turns(conversation_id)
+        trimmed = _trim_turns_by_token_limit(rows, max_context_tokens)
+        if len(trimmed) == len(rows):
+            return
+        key = self._turns_key(conversation_id)
+        self._client.delete(key)
+        if trimmed:
+            self._client.rpush(key, *[self._dump_turn(item) for item in trimmed])
 
     def get_history(self, conversation_id: str) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
@@ -211,8 +329,14 @@ class RedisConversationStore:
             keep = max(1, self.max_messages // 2)
             self._client.ltrim(turns_key, max(0, total - keep), -1)
 
+        self._trim_turns_by_token_limit(conversation_id)
+
     def clear_conversation(self, conversation_id: str) -> None:
-        self._client.delete(self._turns_key(conversation_id), self._max_rounds_key(conversation_id))
+        self._client.delete(
+            self._turns_key(conversation_id),
+            self._max_rounds_key(conversation_id),
+            self._config_key(conversation_id),
+        )
 
     def rollback_to_turn(self, conversation_id: str, turn_id: str) -> bool:
         rows = self._client.lrange(self._turns_key(conversation_id), 0, -1)
@@ -231,6 +355,17 @@ class RedisConversationStore:
         if total > value:
             self._client.ltrim(turns_key, total - value, -1)
 
+    def update_runtime_config(self, conversation_id: str, config: ConversationRuntimeConfigRecord) -> None:
+        current = self._load_runtime_config(conversation_id)
+        for field_name, value in config.__dict__.items():
+            if value is not None:
+                setattr(current, field_name, value)
+        self._client.set(self._config_key(conversation_id), self._dump_runtime_config(current))
+        self._trim_turns_by_token_limit(conversation_id)
+
+    def get_runtime_config(self, conversation_id: str) -> ConversationRuntimeConfigRecord:
+        return self._load_runtime_config(conversation_id)
+
     def get_max_rounds(self, conversation_id: str) -> int:
         value = self._client.get(self._max_rounds_key(conversation_id))
         if value is None:
@@ -242,9 +377,10 @@ class RedisConversationStore:
 
 
 class SQLConversationStore:
-    def __init__(self, max_messages: int = 50, max_rounds: int = 10) -> None:
+    def __init__(self, max_messages: int = 50, max_rounds: int = 10, max_context_tokens: int = 3000) -> None:
         self.max_messages = max_messages
         self.default_max_rounds = max_rounds
+        self.default_max_context_tokens = max_context_tokens
 
     def _load_sources(self, value: str) -> list[SourceItem]:
         try:
@@ -284,6 +420,15 @@ class SQLConversationStore:
             for item in rows
         ]
 
+    def _get_runtime_config_row(self, db, conversation_id: str) -> ConversationRuntimeConfig | None:
+        return db.get(ConversationRuntimeConfig, conversation_id)
+
+    def _resolve_max_context_tokens(self, db, conversation_id: str) -> int:
+        row = self._get_runtime_config_row(db, conversation_id)
+        if row is not None and row.max_context_tokens is not None:
+            return max(1, int(row.max_context_tokens))
+        return self.default_max_context_tokens
+
     def _enforce_limits(self, db, conversation_id: str, max_rounds: int) -> None:
         rows = list(
             db.scalars(
@@ -296,10 +441,22 @@ class SQLConversationStore:
         if len(rows) * 2 > self.max_messages:
             limit = min(limit, max(1, self.max_messages // 2))
         if len(rows) <= limit:
-            return
+            max_context_tokens = self._resolve_max_context_tokens(db, conversation_id)
+            trimmed_rows = list(rows)
+        else:
+            trimmed_rows = rows[len(rows) - limit :]
 
-        delete_ids = [item.id for item in rows[: len(rows) - limit]]
-        db.execute(delete(ConversationMemoryTurn).where(ConversationMemoryTurn.id.in_(delete_ids)))
+        max_context_tokens = self._resolve_max_context_tokens(db, conversation_id)
+        while len(trimmed_rows) > 1 and sum(
+            _estimate_text_tokens(item.user_message) + _estimate_text_tokens(item.assistant_message)
+            for item in trimmed_rows
+        ) > max_context_tokens:
+            trimmed_rows.pop(0)
+
+        keep_ids = {item.id for item in trimmed_rows}
+        delete_ids = [item.id for item in rows if item.id not in keep_ids]
+        if delete_ids:
+            db.execute(delete(ConversationMemoryTurn).where(ConversationMemoryTurn.id.in_(delete_ids)))
 
     def append_turn(
         self,
@@ -330,6 +487,7 @@ class SQLConversationStore:
         with SessionLocal() as db:
             db.execute(delete(ConversationMemoryTurn).where(ConversationMemoryTurn.conversation_id == conversation_id))
             db.execute(delete(ConversationMemoryState).where(ConversationMemoryState.conversation_id == conversation_id))
+            db.execute(delete(ConversationRuntimeConfig).where(ConversationRuntimeConfig.conversation_id == conversation_id))
             db.commit()
 
     def rollback_to_turn(self, conversation_id: str, turn_id: str) -> bool:
@@ -372,12 +530,39 @@ class SQLConversationStore:
                 return self.default_max_rounds
             return max(1, int(state.max_rounds))
 
+    def update_runtime_config(self, conversation_id: str, config: ConversationRuntimeConfigRecord) -> None:
+        with SessionLocal() as db:
+            row = self._get_runtime_config_row(db, conversation_id)
+            if row is None:
+                row = ConversationRuntimeConfig(conversation_id=conversation_id)
+                db.add(row)
+            for field_name, value in config.__dict__.items():
+                if value is not None:
+                    setattr(row, field_name, value)
+            self._enforce_limits(db, conversation_id, self.get_max_rounds(conversation_id))
+            db.commit()
+
+    def get_runtime_config(self, conversation_id: str) -> ConversationRuntimeConfigRecord:
+        with SessionLocal() as db:
+            row = self._get_runtime_config_row(db, conversation_id)
+            if row is None:
+                return ConversationRuntimeConfigRecord()
+            return ConversationRuntimeConfigRecord(
+                top_k=row.top_k,
+                score_threshold=row.score_threshold,
+                retrieval_timeout_seconds=row.retrieval_timeout_seconds,
+                answer_generation_timeout_seconds=row.answer_generation_timeout_seconds,
+                max_answer_chars=row.max_answer_chars,
+                max_context_tokens=row.max_context_tokens,
+            )
+
 
 def build_conversation_store(
     backend: str,
     redis_url: str | None,
     max_messages: int,
     max_rounds: int,
+    max_context_tokens: int,
 ) -> ConversationStore:
     if backend == "redis":
         if not redis_url:
@@ -386,7 +571,16 @@ def build_conversation_store(
             redis_url=redis_url,
             max_messages=max_messages,
             max_rounds=max_rounds,
+            max_context_tokens=max_context_tokens,
         )
     if backend in {"sql", "mysql"}:
-        return SQLConversationStore(max_messages=max_messages, max_rounds=max_rounds)
-    return InMemoryConversationStore(max_messages=max_messages, max_rounds=max_rounds)
+        return SQLConversationStore(
+            max_messages=max_messages,
+            max_rounds=max_rounds,
+            max_context_tokens=max_context_tokens,
+        )
+    return InMemoryConversationStore(
+        max_messages=max_messages,
+        max_rounds=max_rounds,
+        max_context_tokens=max_context_tokens,
+    )

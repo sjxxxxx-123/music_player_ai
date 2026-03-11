@@ -27,8 +27,12 @@ chat:
   tools_registry_file: ./data/tools/tools.yaml
   retrieval_top_k: 5
   score_threshold: 0.55
+  retrieval_timeout_seconds: 8
+  answer_generation_timeout_seconds: 20
+  max_answer_chars: 500
   sse_chunk_size: 40
   max_context_rounds: 10
+  max_context_tokens: 3000
   quick_questions:
     - 知识库中有多少份文档？
     - 请概述当前知识库的核心主题。

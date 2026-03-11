@@ -38,3 +38,21 @@ class ConversationMemoryState(Base):
         onupdate=func.now(),
         nullable=False,
     )
+
+
+class ConversationRuntimeConfig(Base):
+    __tablename__ = "conversation_runtime_configs"
+
+    conversation_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    top_k: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    score_threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    retrieval_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    answer_generation_timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_answer_chars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_context_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

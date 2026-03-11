@@ -21,6 +21,7 @@ from app.schemas.chat import (
     ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    ConversationContextConfigResponse,
     ConversationContextConfigRequest,
     ConversationHistoryResponse,
     ConversationRollbackRequest,
@@ -31,14 +32,18 @@ from app.schemas.chat import (
     RefusalConfigResponse,
     SensitiveWordsResponse,
     SensitiveWordsUpdateRequest,
+    ConversationFeedbackRequest,
+    ConversationFeedbackResponse,
 )
 from app.services.chat import (
     clear_conversation_context,
+    get_conversation_config,
     get_conversation_history,
     get_quick_questions,
     handle_chat_completion,
+    feedback_service,
     rollback_conversation_context,
-    set_conversation_max_rounds,
+    update_conversation_config,
 )
 from app.services.chat.dialogue_rules import dialogue_rule_engine
 from app.services.asr import ASRServiceError, transcribe_audio
@@ -202,18 +207,25 @@ def rollback_history(
     return {"message": "Conversation rolled back successfully."}
 
 
+@router.get("/conversations/{conversation_id}/settings", response_model=ConversationContextConfigResponse)
+def get_context_settings(
+    conversation_id: str,
+    current_user: User = Depends(get_current_user),
+) -> ConversationContextConfigResponse:
+    return get_conversation_config(user_id=current_user.id, conversation_id=conversation_id)
+
+
 @router.post("/conversations/{conversation_id}/settings")
 def update_context_settings(
     conversation_id: str,
     payload: ConversationContextConfigRequest,
     current_user: User = Depends(get_current_user),
-) -> dict[str, int]:
-    value = set_conversation_max_rounds(
+) -> ConversationContextConfigResponse:
+    return update_conversation_config(
         user_id=current_user.id,
         conversation_id=conversation_id,
-        max_rounds=payload.max_rounds,
+        payload=payload,
     )
-    return {"max_rounds": value}
 
 
 @router.get("/quick-questions", response_model=QuickQuestionsResponse)
@@ -353,3 +365,54 @@ async def asr_transcribe(
         return ASRTranscribeResponse(**payload)
     except ASRServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.post("/feedback", response_model=ConversationFeedbackResponse)
+def submit_feedback(
+    payload: ConversationFeedbackRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ConversationFeedbackResponse:
+    """
+    提交用户对对话轮次的反馈。
+
+    - **conversation_id**: 会话ID
+    - **message_id**: 消息ID
+    - **rating**: 评分（1=赞，-1=踩，0=中立）
+    - **correction**: 可选的修正答案
+    - **notes**: 可选的用户备注
+    - **relevance_score**: 可选的相关度评分（0-1）
+    """
+    return feedback_service.submit_feedback(
+        db=db,
+        user_id=current_user.id,
+        payload=payload,
+    )
+
+
+@router.get("/conversations/{conversation_id}/feedback", response_model=list[ConversationFeedbackResponse])
+def get_conversation_feedback(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[ConversationFeedbackResponse]:
+    """获取某次对话的所有反馈记录。"""
+    return feedback_service.get_conversation_feedback(
+        db=db,
+        user_id=current_user.id,
+        conversation_id=conversation_id,
+    )
+
+
+@router.get("/conversations/{conversation_id}/feedback/stats")
+def get_feedback_stats(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """获取某次对话的反馈统计信息。"""
+    return feedback_service.get_feedback_stats(
+        db=db,
+        user_id=current_user.id,
+        conversation_id=conversation_id,
+    )

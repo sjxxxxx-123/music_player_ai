@@ -6,14 +6,17 @@ from app.core.config import settings
 from app.schemas.chat import (
     ChatCompletionRequest,
     ChatMessage,
+    ConversationContextConfigRequest,
+    ConversationContextConfigResponse,
     ConversationHistoryResponse,
     ConversationTurn,
     QuickQuestionItem,
 )
 from app.services.chat.langgraph_agent import chat_graph
 from app.services.chat.dialogue_rules import dialogue_rule_engine
-from app.services.chat.memory_store import build_conversation_store
+from app.services.chat.memory_store import ConversationRuntimeConfigRecord, build_conversation_store
 from app.services.chat.retriever import resolve_target_knowledge_bases
+from app.services.chat.runtime_controls import trim_answer_markdown
 from app.services.chat.semantic_corrector import correct_semantic_errors
 
 conversation_store = build_conversation_store(
@@ -21,6 +24,7 @@ conversation_store = build_conversation_store(
     redis_url=settings.memory.redis_url,
     max_messages=settings.memory.max_messages,
     max_rounds=settings.chat.max_context_rounds,
+    max_context_tokens=settings.chat.max_context_tokens,
 )
 
 
@@ -50,6 +54,32 @@ def _build_contextual_query(history: list[ChatMessage], question: str, max_round
     )
 
 
+def _effective_conversation_config(
+    *,
+    conversation_id: str,
+    scoped_conversation_id: str,
+) -> ConversationContextConfigResponse:
+    runtime = conversation_store.get_runtime_config(scoped_conversation_id)
+    return ConversationContextConfigResponse(
+        conversation_id=conversation_id,
+        max_rounds=conversation_store.get_max_rounds(scoped_conversation_id),
+        max_context_tokens=runtime.max_context_tokens or settings.chat.max_context_tokens,
+        top_k=runtime.top_k or settings.chat.retrieval_top_k,
+        score_threshold=(
+            runtime.score_threshold
+            if runtime.score_threshold is not None
+            else settings.chat.score_threshold
+        ),
+        retrieval_timeout_seconds=(
+            runtime.retrieval_timeout_seconds or settings.chat.retrieval_timeout_seconds
+        ),
+        answer_generation_timeout_seconds=(
+            runtime.answer_generation_timeout_seconds or settings.chat.answer_generation_timeout_seconds
+        ),
+        max_answer_chars=runtime.max_answer_chars or settings.chat.max_answer_chars,
+    )
+
+
 def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> dict:
     conversation_id = payload.conversation_id or uuid4().hex
     scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
@@ -57,7 +87,11 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
     if payload.max_rounds is not None:
         conversation_store.set_max_rounds(scoped_conversation_id, payload.max_rounds)
 
-    max_rounds = conversation_store.get_max_rounds(scoped_conversation_id)
+    effective_config = _effective_conversation_config(
+        conversation_id=conversation_id,
+        scoped_conversation_id=scoped_conversation_id,
+    )
+    max_rounds = effective_config.max_rounds
     history = conversation_store.get_history(scoped_conversation_id)
 
     latest_user = None
@@ -83,6 +117,7 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
 
     if input_decision.route is not None and input_decision.answer_markdown is not None:
         direct_answer, _ = dialogue_rule_engine.filter_text(input_decision.answer_markdown)
+        direct_answer = trim_answer_markdown(direct_answer, effective_config.max_answer_chars)
         conversation_store.append_turn(
             scoped_conversation_id,
             user_message=ChatMessage(role="user", content=merged_question),
@@ -126,12 +161,14 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
         "history": history,
         "knowledge_bases": knowledge_bases,
         "dataset_ref": payload.dataset_ref,
-        "top_k": payload.top_k or settings.chat.retrieval_top_k,
+        "top_k": payload.top_k or effective_config.top_k,
         "score_threshold": (
             payload.score_threshold
             if payload.score_threshold is not None
-            else settings.chat.score_threshold
+            else effective_config.score_threshold
         ),
+        "retrieval_timeout_seconds": effective_config.retrieval_timeout_seconds,
+        "answer_generation_timeout_seconds": effective_config.answer_generation_timeout_seconds,
         "retrieval_filter": payload.retrieval_filter,
         "enable_question_rewrite": payload.enable_question_rewrite,
         "enable_llm_enhancement": payload.enable_llm_enhancement,
@@ -151,6 +188,7 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
 
     result = chat_graph.invoke(state)
     filtered_answer, _ = dialogue_rule_engine.filter_text(result["answer_markdown"])
+    filtered_answer = trim_answer_markdown(filtered_answer, effective_config.max_answer_chars)
 
     conversation_store.append_turn(
         scoped_conversation_id,
@@ -183,6 +221,10 @@ def get_conversation_history(user_id: int, conversation_id: str) -> Conversation
     return ConversationHistoryResponse(
         conversation_id=conversation_id,
         max_rounds=conversation_store.get_max_rounds(scoped),
+        settings=_effective_conversation_config(
+            conversation_id=conversation_id,
+            scoped_conversation_id=scoped,
+        ),
         turns=[
             ConversationTurn(
                 turn_id=turn.turn_id,
@@ -213,6 +255,42 @@ def set_conversation_max_rounds(user_id: int, conversation_id: str, max_rounds: 
     scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
     conversation_store.set_max_rounds(scoped, max_rounds)
     return conversation_store.get_max_rounds(scoped)
+
+
+def get_conversation_config(user_id: int, conversation_id: str) -> ConversationContextConfigResponse:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    return _effective_conversation_config(
+        conversation_id=conversation_id,
+        scoped_conversation_id=scoped,
+    )
+
+
+def update_conversation_config(
+    user_id: int,
+    conversation_id: str,
+    payload: ConversationContextConfigRequest,
+) -> ConversationContextConfigResponse:
+    scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+
+    if payload.max_rounds is not None:
+        conversation_store.set_max_rounds(scoped, payload.max_rounds)
+
+    conversation_store.update_runtime_config(
+        scoped,
+        ConversationRuntimeConfigRecord(
+            top_k=payload.top_k,
+            score_threshold=payload.score_threshold,
+            retrieval_timeout_seconds=payload.retrieval_timeout_seconds,
+            answer_generation_timeout_seconds=payload.answer_generation_timeout_seconds,
+            max_answer_chars=payload.max_answer_chars,
+            max_context_tokens=payload.max_context_tokens,
+        ),
+    )
+
+    return _effective_conversation_config(
+        conversation_id=conversation_id,
+        scoped_conversation_id=scoped,
+    )
 
 
 def get_quick_questions() -> list[QuickQuestionItem]:

@@ -5,6 +5,8 @@ from typing import Any
 
 from openai import OpenAI
 
+from app.services.chat.runtime_controls import run_with_timeout
+
 
 class LLMGateway:
     def __init__(self) -> None:
@@ -25,6 +27,7 @@ class LLMGateway:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float = 0.2,
+        timeout_seconds: int | None = None,
     ) -> str:
         if not self._client:
             # Fallback keeps the system functional even without external LLM credentials.
@@ -35,10 +38,14 @@ class LLMGateway:
                     break
             return f"当前未配置外部 LLM。以下是基于规则的回复：\n\n{user_text}"
 
-        completion = self._client.chat.completions.create(
-            model=model or self._default_model,
-            messages=messages,
-            temperature=temperature,
+        completion = run_with_timeout(
+            lambda: self._client.chat.completions.create(
+                model=model or self._default_model,
+                messages=messages,
+                temperature=temperature,
+            ),
+            timeout_seconds=timeout_seconds,
+            message="LLM generation timed out.",
         )
         return completion.choices[0].message.content or ""
 

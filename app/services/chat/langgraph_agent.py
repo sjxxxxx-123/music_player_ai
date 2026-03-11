@@ -16,6 +16,7 @@ from app.services.chat.llm_gateway import llm_gateway
 from app.services.chat.pandas_sandbox import SandboxError, run_pandas_code
 from app.services.chat.query_optimizer import rewrite_query
 from app.services.chat.retriever import retrieve_knowledge_sources
+from app.services.chat.runtime_controls import OperationTimeoutError, run_with_timeout
 from app.services.chat.tool_registry import ToolExecutionError, parse_tool_arguments, tool_registry
 
 Intent = Literal[
@@ -42,6 +43,8 @@ class AgentState(TypedDict):
     dataset_ref: str | None
     top_k: int
     score_threshold: float
+    retrieval_timeout_seconds: int
+    answer_generation_timeout_seconds: int
     retrieval_filter: RetrievalFilter | None
     enable_question_rewrite: bool
     enable_llm_enhancement: bool
@@ -170,6 +173,7 @@ def _build_followups(
     model: str,
     temperature: float,
     enable_llm: bool,
+    timeout_seconds: int | None,
 ) -> list[str]:
     if not sources:
         return [
@@ -190,7 +194,15 @@ def _build_followups(
                 "content": f"用户问题：{question}\n参考来源：{'; '.join(labels)}",
             },
         ]
-        generated = llm_gateway.generate(prompt, model=model, temperature=min(temperature, 0.4)).strip()
+        try:
+            generated = llm_gateway.generate(
+                prompt,
+                model=model,
+                temperature=min(temperature, 0.4),
+                timeout_seconds=timeout_seconds,
+            ).strip()
+        except OperationTimeoutError:
+            generated = ""
         if generated and not generated.startswith("当前未配置外部 LLM"):
             parsed: list[str] = []
             for line in generated.splitlines():
@@ -408,14 +420,37 @@ def _knowledge_node(state: AgentState) -> AgentState:
         )
         return state
 
-    sources = retrieve_knowledge_sources(
-        db=state["db"],
-        query=rewritten,
-        knowledge_bases=state["knowledge_bases"],
-        top_k=state["top_k"],
-        score_threshold=state["score_threshold"],
-        retrieval_filter=state["retrieval_filter"],
-    )
+    try:
+        sources = run_with_timeout(
+            lambda: retrieve_knowledge_sources(
+                db=state["db"],
+                query=rewritten,
+                knowledge_bases=state["knowledge_bases"],
+                top_k=state["top_k"],
+                score_threshold=state["score_threshold"],
+                retrieval_filter=state["retrieval_filter"],
+            ),
+            timeout_seconds=state["retrieval_timeout_seconds"],
+            message="知识检索超时，请稍后重试或缩小检索范围。",
+        )
+    except OperationTimeoutError:
+        state["tool_calls"] = []
+        state["citations"] = []
+        state["sources"] = []
+        state["top_similarity_score"] = None
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 回答\n知识检索超时，请稍后重试，或减少知识库范围/降低问题复杂度。",
+            (
+                [
+                    "只查询一个知识库再试一次",
+                    "把问题拆成更短的子问题",
+                    "调低 top_k 或缩小文档过滤范围",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
     state["sources"] = sources
     state["top_similarity_score"] = max((item.score for item in sources), default=None)
     state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
@@ -445,6 +480,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
 
     answer = ""
     use_llm_enhancement = state["enable_llm_enhancement"] and llm_gateway.enabled
+    answer_timed_out = False
     if use_llm_enhancement:
         answer_prompt = [
             {
@@ -463,12 +499,26 @@ def _knowledge_node(state: AgentState) -> AgentState:
                 ),
             },
         ]
-        answer = llm_gateway.generate(answer_prompt, model=state["model"], temperature=state["temperature"])
+        try:
+            answer = llm_gateway.generate(
+                answer_prompt,
+                model=state["model"],
+                temperature=state["temperature"],
+                timeout_seconds=state["answer_generation_timeout_seconds"],
+            )
+        except OperationTimeoutError:
+            answer_timed_out = True
+            answer = ""
         if answer.startswith("当前未配置外部 LLM"):
             use_llm_enhancement = False
 
     if not use_llm_enhancement:
         answer = _build_rule_spliced_answer(question=question, sources=sources)
+    elif answer_timed_out:
+        answer = "提示：答案生成超时，以下返回基于检索结果的快速摘要。\n\n" + _build_rule_spliced_answer(
+            question=question,
+            sources=sources,
+        )
 
     answer = _normalize_markdown(answer)
     citations, sources_block = _build_citations(sources)
@@ -494,6 +544,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
             model=state["model"],
             temperature=state["temperature"],
             enable_llm=state["enable_llm_enhancement"],
+            timeout_seconds=state["answer_generation_timeout_seconds"],
         )
         if state["enable_followup_guidance"]
         else []
@@ -611,9 +662,17 @@ def _pandas_node(state: AgentState) -> AgentState:
         {"role": "user", "content": f"问题：{question}"},
     ]
 
-    generated_code = llm_gateway.generate(code_prompt, model=state["model"], temperature=0)
+    try:
+        generated_code = llm_gateway.generate(
+            code_prompt,
+            model=state["model"],
+            temperature=0,
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+    except OperationTimeoutError:
+        generated_code = ""
     generated_code = _strip_python_fence(generated_code)
-    if generated_code.startswith("当前未配置外部 LLM"):
+    if not generated_code or generated_code.startswith("当前未配置外部 LLM"):
         generated_code = (
             "result = {\n"
             "    'rows': int(df.shape[0]),\n"
@@ -730,7 +789,15 @@ def _general_node(state: AgentState) -> AgentState:
         prompt.append({"role": item.role, "content": item.content})
     prompt.append({"role": "user", "content": state["corrected_question"]})
 
-    answer = llm_gateway.generate(prompt, model=state["model"], temperature=state["temperature"])
+    try:
+        answer = llm_gateway.generate(
+            prompt,
+            model=state["model"],
+            temperature=state["temperature"],
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+    except OperationTimeoutError:
+        answer = "当前回答生成超时，请稍后重试，或把问题拆成更短的一轮继续提问。"
     state["citations"] = []
     state["answer_markdown"] = _build_markdown_with_followups(
         f"## 回答\n{answer}",

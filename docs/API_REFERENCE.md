@@ -133,6 +133,15 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
 - `tools`: OpenAI 风格工具定义数组（`type=function`，携带 `name/description/parameters`）。
 - `tool_choice`: 工具选择策略（`auto/none/required` 或指定工具对象）。
 
+模块六扩展参数与行为：
+
+- 全局默认值来自 `config/config.yaml > chat`，会话级配置通过 settings 接口覆盖。
+- 生效优先级：请求级显式参数（如 `top_k/score_threshold`） > 会话级 settings > 全局默认配置。
+- `chat.retrieval_timeout_seconds`: 知识检索超时时间；超时后返回友好提示，并建议缩小检索范围。
+- `chat.answer_generation_timeout_seconds`: 答案生成超时时间；超时后返回简化兜底回复或基于检索结果的快速摘要。
+- `chat.max_answer_chars`: 最终回答最大字符数；超过后自动截断，并追加“内容已按长度限制截断”提示。
+- `chat.max_context_tokens`: 会话上下文 token 近似上限；超出后会自动清理最旧对话，优先保留最新一轮。
+
 模块二关键响应字段：
 
 - `recognized_intent`: 意图识别结果（如 `knowledge_query/system_help/knowledge_base_management`）。
@@ -178,6 +187,10 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/clear" \
 - 认证: 是（Bearer Token）
 - 响应码: `200, 422`
 
+说明：
+
+- 响应中的 `settings` 字段会返回当前会话生效中的上下文配置，包括 `max_rounds/max_context_tokens/top_k/score_threshold/retrieval_timeout_seconds/answer_generation_timeout_seconds/max_answer_chars`。
+
 调用示例：
 
 ```bash
@@ -200,11 +213,34 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/rollback"
   -d '{"turn_id":"<TURN_ID>"}'
 ```
 
-## `POST /api/v1/chat/conversations/{conversation_id}/settings`
-- 名称: `Update Context Settings`
-- 说明: 设置会话上下文最大轮数。
+## `GET /api/v1/chat/conversations/{conversation_id}/settings`
+- 名称: `Get Context Settings`
+- 说明: 获取指定会话当前生效的上下文与运行时配置。
 - 认证: 是（Bearer Token）
 - 响应码: `200, 422`
+
+调用示例：
+
+```bash
+curl -X GET "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/settings" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+## `POST /api/v1/chat/conversations/{conversation_id}/settings`
+- 名称: `Update Context Settings`
+- 说明: 设置会话级上下文与运行时配置，未传字段保持原值。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 422`
+
+可设置字段：
+
+- `max_rounds`: 多轮上下文保留轮数。
+- `max_context_tokens`: 会话上下文 token 近似上限。
+- `top_k`: 默认检索召回条数。
+- `score_threshold`: 默认检索相似度阈值。
+- `retrieval_timeout_seconds`: 默认检索超时时间。
+- `answer_generation_timeout_seconds`: 默认答案生成超时时间。
+- `max_answer_chars`: 最终回答最大字符数。
 
 调用示例：
 
@@ -212,7 +248,15 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/rollback"
 curl -X POST "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/settings" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"max_rounds":10}'
+  -d '{
+    "max_rounds": 10,
+    "max_context_tokens": 3000,
+    "top_k": 6,
+    "score_threshold": 0.35,
+    "retrieval_timeout_seconds": 8,
+    "answer_generation_timeout_seconds": 20,
+    "max_answer_chars": 500
+  }'
 ```
 
 ## `POST /api/v1/chat/quick-ask`
@@ -504,3 +548,119 @@ curl -X POST "http://127.0.0.1:8000/chat/completions" \
 
 - 默认从 `data/tools/tools.yaml` 读取工具定义。
 - 开发者仅需声明 `name`、`description`、`args_schema(parameters)` 即可注册。
+
+## `POST /api/v1/chat/feedback`
+- 名称: `Submit Feedback`
+- 说明: 用户提交对对话轮次的反馈（赞、踩或修正答案），支持点踩时自动重新生成答案。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 422`
+
+请求体：
+
+- `conversation_id`: 会话ID
+- `message_id`: 消息ID
+- `rating`: 评分（1=赞、-1=踩、0=中立）
+- `correction`: 可选的修正答案文本
+- `notes`: 可选的用户备注
+- `relevance_score`: 可选的相关度评分(0-1)
+- `auto_regenerate`: 可选布尔值(默认false)。当 rating=-1 时，若为 true，系统会自动调用 LLM 根据对话上下文重新生成答案
+- `regenerate_timeout_seconds`: 可选整数(1-300)。重新生成答案的超时时间（秒）
+
+响应体：
+
+- `id`: 反馈记录ID
+- `conversation_id`: 会话ID
+- `message_id`: 消息ID
+- `rating`: 评分
+- `correction`: 修正答案（如果有）
+- `notes`: 用户备注
+- `relevance_score`: 相关度评分
+- `created_at`: 创建时间
+- `updated_at`: 更新时间
+- `regenerated_answer`: 当 auto_regenerate=true 且 rating=-1 时返回新生成的答案，否则为 null
+
+调用示例（点踩且自动重新生成）：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/chat/feedback" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "conversation_id": "conv-001",
+    "message_id": "msg-12345",
+    "rating": -1,
+    "correction": null,
+    "notes": "答案不准确",
+    "relevance_score": null,
+    "auto_regenerate": true,
+    "regenerate_timeout_seconds": 30
+  }'
+```
+
+响应示例：
+
+```json
+{
+  "id": 1,
+  "conversation_id": "conv-001",
+  "message_id": "msg-12345",
+  "rating": -1,
+  "correction": null,
+  "notes": "答案不准确",
+  "relevance_score": null,
+  "created_at": "2026-03-11T10:30:45.123Z",
+  "updated_at": "2026-03-11T10:30:45.123Z",
+  "regenerated_answer": "这是根据对话上下文重新生成的答案..."
+}
+```
+
+调用示例（点赞）：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/chat/feedback" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "conversation_id": "conv-001",
+    "message_id": "msg-12345",
+    "rating": 1,
+    "correction": null,
+    "notes": "回答很准确和有用",
+    "relevance_score": 0.95
+  }'
+```
+
+## `GET /api/v1/chat/conversations/{conversation_id}/feedback`
+- 名称: `Get Conversation Feedback`
+- 说明: 获取某次对话的所有反馈记录。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 422`
+
+调用示例：
+
+```bash
+curl -X GET "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/feedback" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+## `GET /api/v1/chat/conversations/{conversation_id}/feedback/stats`
+- 名称: `Get Feedback Stats`
+- 说明: 获取某次对话的反馈统计信息（赞数、踩数、相关度等）。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 422`
+
+返回值：
+
+- `total_feedbacks`: 总反馈数
+- `likes`: 点赞数
+- `dislikes`: 点踩数
+- `neutral`: 中立反馈数
+- `corrections`: 包含修正答案的反馈数
+- `average_relevance_score`: 平均相关度评分
+
+调用示例：
+
+```bash
+curl -X GET "http://127.0.0.1:8000/api/v1/chat/conversations/conv-001/feedback/stats" \
+  -H "Authorization: Bearer <TOKEN>"
+```
