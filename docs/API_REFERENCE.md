@@ -122,7 +122,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
 - `knowledge_base_ids`: 多知识库检索列表；和 `knowledge_base_id` 都不传时，默认检索当前用户全部可见知识库。
 - `retrieval_filter.document_types`: 按文档类型过滤，如 `pdf/md/txt`。
 - `retrieval_filter.uploaded_after` / `retrieval_filter.uploaded_before`: 按上传时间过滤（ISO8601）。
-- `enable_semantic_correction`: 是否开启语义纠错（错别字修正等）。
+- `enable_semantic_correction`: 是否开启语义纠错（错别字修正等，已增强音乐领域术语/歌手/歌名纠错）。
 - `enable_question_rewrite`: 是否开启问题重写。
 - `enable_llm_enhancement`: 是否开启 LLM 增强答案（关闭时走规则拼接）。
 - `enable_followup_guidance`: 是否在答案末尾自动追加 2-3 条追问引导。

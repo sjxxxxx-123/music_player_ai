@@ -72,7 +72,7 @@ class ChatCompletionRequest(BaseModel):
     )
     enable_semantic_correction: bool = Field(
         default=True,
-        description="是否启用语义纠错（如错别字修正）",
+        description="是否启用语义纠错（如错别字修正，含音乐领域术语增强）",
     )
     enable_question_rewrite: bool = Field(
         default=True,
