@@ -49,14 +49,14 @@ class ChatSettings(BaseModel):
     tool_call_model: str = "qwen-turbo"
     pandas_generation_model: str = "qwen-max"
     tools_registry_file: str = "./data/tools/tools.yaml"
-    retrieval_top_k: int = Field(default=5, ge=1, le=20)
-    score_threshold: float = Field(default=0.55, ge=0.0)
-    retrieval_timeout_seconds: int = Field(default=8, ge=1, le=120)
-    answer_generation_timeout_seconds: int = Field(default=20, ge=1, le=300)
-    max_answer_chars: int = Field(default=500, ge=100, le=5000)
+    retrieval_top_k: int = Field(default=20, ge=1, le=20)
+    score_threshold: float = Field(default=0.0, ge=0.0)
+    retrieval_timeout_seconds: int = Field(default=120, ge=1, le=120)
+    answer_generation_timeout_seconds: int = Field(default=300, ge=1, le=300)
+    max_answer_chars: int = Field(default=5000, ge=100, le=5000)
     sse_chunk_size: int = Field(default=40, ge=1)
-    max_context_rounds: int = Field(default=10, ge=1, le=100)
-    max_context_tokens: int = Field(default=3000, ge=128, le=50000)
+    max_context_rounds: int = Field(default=100, ge=1, le=100)
+    max_context_tokens: int = Field(default=50000, ge=128, le=50000)
     quick_questions: list[str] = Field(
         default_factory=lambda: [
             "知识库中有多少份文档？",

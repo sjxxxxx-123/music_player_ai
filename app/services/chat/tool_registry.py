@@ -463,9 +463,12 @@ class ToolRegistry:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         if db is None:
-            return {"ingested": False, "reason": "db session unavailable"}
+            return {"ingested": False, "reason": "数据库连接不可用"}
         if kb_id is None:
-            return {"ingested": False, "reason": "missing knowledge_base_id and no active KB context"}
+            return {
+                "ingested": False,
+                "reason": "未指定知识库：请在请求中传入 knowledge_base_ids 或 knowledge_base_id，或先创建一个知识库"
+            }
 
         kb = db.get(KnowledgeBase, kb_id)
         if kb is None:

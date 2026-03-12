@@ -25,10 +25,10 @@ chat:
   tool_call_model: qwen-turbo
   pandas_generation_model: qwen-max
   tools_registry_file: ./data/tools/tools.yaml
-  retrieval_top_k: 5
-  score_threshold: 0.55
-  retrieval_timeout_seconds: 8
-  answer_generation_timeout_seconds: 20
+  retrieval_top_k: 20
+  score_threshold: 0.0
+  retrieval_timeout_seconds: 120
+  answer_generation_timeout_seconds: 300
   max_answer_chars: 500
   sse_chunk_size: 40
   max_context_rounds: 10
@@ -61,7 +61,7 @@ dialogue:
   refusal_message: 该问题不在可回答范围内，请咨询平台业务相关内容。
 
 memory:
-  backend: memory
+  backend: sql
   redis_url: redis://localhost:6379/0
   max_messages: 80
 

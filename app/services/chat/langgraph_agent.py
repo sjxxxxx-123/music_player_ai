@@ -114,9 +114,12 @@ def _to_int(value) -> int | None:
         return None
 
 
-_NETEASE_KEYWORDS = [
+# 明确的音乐查询动词：只有这些动词+音乐对象才触发网易云
+_NETEASE_QUERY_VERBS = ["搜", "查", "找", "看", "听", "推荐", "相似", "咋", "如何", "怎样", "怎么", "获取", "给我"]
+
+# 明确的音乐对象：歌曲、歌手、歌词等
+_NETEASE_MUSIC_OBJECTS = [
     "网易云",
-    "音乐",
     "歌曲",
     "歌单",
     "歌手",
@@ -127,15 +130,22 @@ _NETEASE_KEYWORDS = [
     "乐评",
     "评价",
     "弹幕",
-    "搜歌",
-    "听歌",
-    "周杰伦",
 ]
 
 
 def _is_netease_question(text: str) -> bool:
+    """严格检查：网易云触发需要 (明确提网易云) 或 (有查询动词+音乐对象)."""
     lowered = text.lower()
-    return any(item in lowered for item in _NETEASE_KEYWORDS)
+    
+    # 强意图：直接提到网易云
+    if "网易云" in lowered:
+        return True
+    
+    # 二级检查：需要同时有查询动词和音乐对象
+    has_query_verb = any(verb in lowered for verb in _NETEASE_QUERY_VERBS)
+    has_music_object = any(obj in lowered for obj in _NETEASE_MUSIC_OBJECTS if obj != "网易云")
+    
+    return has_query_verb and has_music_object
 
 
 def _first_positive_int_from_text(text: str) -> int | None:
@@ -353,7 +363,7 @@ def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, d
     if dataset_ref and "pandas_analyzer" in tool_names and any(item in lowered for item in data_keywords):
         return "pandas_analyzer", {"dataset_ref": dataset_ref, "question": question}
 
-    if any(item in lowered for item in _NETEASE_KEYWORDS):
+    if _is_netease_question(question):
         maybe_id = _first_positive_int_from_text(question)
 
         if any(item in lowered for item in ["评论", "热评", "评论区", "乐评", "评价", "弹幕"]):
@@ -767,19 +777,10 @@ def _tool_use_node(state: AgentState) -> AgentState:
 
                 kb_state = _knowledge_node(state)
                 if kb_state.get("sources"):
-                    kb_state["answer_markdown"] = "## 网易云实时结果\n" + tool_markdown + "\n\n" + kb_state[
-                        "answer_markdown"
-                    ]
                     return kb_state
 
                 # 知识库没有命中时，直接回退到大模型生成
                 general_state = _general_node(state)
-                general_state["answer_markdown"] = (
-                    "## 网易云实时结果\n"
-                    + tool_markdown
-                    + "\n\n"
-                    + general_state["answer_markdown"]
-                )
                 return general_state
 
             # 无可用知识库时，直接基于工具结果生成答案
@@ -810,10 +811,7 @@ def _tool_use_node(state: AgentState) -> AgentState:
 
                 if enhanced and not enhanced.startswith("当前未配置外部 LLM"):
                     state["answer_markdown"] = _build_markdown_with_followups(
-                        "## 网易云实时结果\n"
-                        + tool_markdown
-                        + "\n\n## 美化回答\n"
-                        + _normalize_markdown(enhanced),
+                        _normalize_markdown(enhanced),
                         (
                             ["要不要我把结果结构化成表格？", "是否需要推荐相似歌曲？", "是否保存到知识库供后续检索？"]
                             if state["enable_followup_guidance"]
@@ -822,10 +820,11 @@ def _tool_use_node(state: AgentState) -> AgentState:
                     )
                     return state
 
+            # 无LLM增强时，直接返回工具的美化输出
             state["answer_markdown"] = _build_markdown_with_followups(
-                "## 网易云实时结果\n" + tool_markdown,
+                tool_markdown,
                 (
-                    ["要不要我继续检索你本地知识库？", "是否需要我推荐相似歌曲？", "要不要把结果写入知识库？"]
+                    ["要不要我把结果结构化成表格？", "是否需要推荐相似歌曲？", "要不要把结果写入知识库？"]
                     if state["enable_followup_guidance"]
                     else []
                 ),
