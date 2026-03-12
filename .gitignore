@@ -25,3 +25,6 @@ tmp/
 *.ogg
 *.flac
 *.pkl
+
+.idea
+.vscode
