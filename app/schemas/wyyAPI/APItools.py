@@ -1004,17 +1004,6 @@ def get_song_artists(song_ids: str) -> Dict:
 def get_singer_complete_info(singer_id: int) -> Dict:
     """
     获取歌手完整信息并存入数据库。
-    返回: {
-        "success": bool,
-        "singer_id": int,
-        "data": {
-            "name": str,
-            "img_url": str,
-            "img1v1_url": str,
-            "description": str
-        },
-        "error": str (可选)
-    }
     """
     if not isinstance(singer_id, int) or singer_id <= 0:
         return {"success": False, "error": f"歌手ID {singer_id} 必须为正整数"}
@@ -1027,7 +1016,7 @@ def get_singer_complete_info(singer_id: int) -> Dict:
         'description': None
     }
 
-    # /artists
+    # 1. 从 /artists 获取基础信息（名称和图片）
     artists_resp = _request_api("/artists", method="GET", data={"id": singer_id})
     if artists_resp["success"] and artists_resp["data"].get("code") == 200:
         artist = artists_resp["data"].get("artist", {})
@@ -1035,23 +1024,29 @@ def get_singer_complete_info(singer_id: int) -> Dict:
         singer_data['img_url'] = artist.get("picUrl")
         singer_data['img1v1_url'] = artist.get("img1v1Url")
 
-    # /artist/detail
+    # 2. 从 /artist/detail 补充信息（包括简介）
     detail_resp = _request_api("/artist/detail", method="GET", data={"id": singer_id})
     if detail_resp["success"] and detail_resp["data"].get("code") == 200:
         detail = detail_resp["data"].get("data", {}).get("artist", {})
+        # 图片（如果之前未获取到）
         if not singer_data['img_url']:
             singer_data['img_url'] = detail.get("picUrl")
         if not singer_data['img1v1_url']:
             singer_data['img1v1_url'] = detail.get("img1v1Url")
+        # 简介：优先使用 briefDesc
+        brief_desc = detail.get("briefDesc")
+        if brief_desc:
+            singer_data['description'] = brief_desc.strip()
 
-    # /artist/desc
-    desc_resp = _request_api("/artist/desc", method="GET", data={"id": singer_id})
-    if desc_resp["success"] and desc_resp["data"].get("code") == 200:
-        singer_data['description'] = desc_resp["data"].get("desc", "").strip()
+    # 3. 如果 briefDesc 为空，再尝试从 /artist/desc 获取
     if not singer_data['description']:
-        singer_data['description'] = "暂无介绍"
+        desc_resp = _request_api("/artist/desc", method="GET", data={"id": singer_id})
+        if desc_resp["success"] and desc_resp["data"].get("code") == 200:
+            singer_data['description'] = desc_resp["data"].get("desc", "").strip()
+        if not singer_data['description']:
+            singer_data['description'] = "暂无介绍"
 
-    # 存入数据库
+    # 4. 存入数据库（保持不变）
     conn = None
     try:
         conn = pymysql.connect(**DB_CONFIG)
@@ -1085,8 +1080,6 @@ def get_singer_complete_info(singer_id: int) -> Dict:
         "singer_id": singer_id,
         "data": singer_data
     }
-
-
 def get_song_lyric(song_id: int) -> Dict:
     """
     获取歌曲歌词并存入数据库。
@@ -1589,8 +1582,159 @@ def get_style_detail(style_name: str) -> Dict:
         "singer_ids": list(all_singer_ids)
     }
 
+def get_song_comments_by_id(song_id: str) -> Dict:
+    """
+    获取歌曲评论。
+    :param song_id: 音乐ID（必选）
+    :param limit: 取出评论数量，默认为20
+    :param offset: 偏移数量，用于分页，如 (页数-1)*limit
+    :return: {
+        "success": bool,
+        "data": dict,  # 原始API返回的数据（包含评论列表、总评论数等）
+        "comments": List[dict],  # 简化后的评论列表（包含评论内容、用户、时间等）
+        "total": int,  # 总评论数
+        "error": str (可选)
+    }
+    """
+    # 参数校验\
+    song_id=int(song_id)
+    if not isinstance(song_id, int) or song_id <= 0:
+        return {"success": False, "error": "歌曲ID必须是正整数"}
 
+    # 构建请求参数
+    params = {"id": song_id, "limit": 500, "offset": 0}
+
+    # 调用API
+    result = _request_api("/comment/music", method="GET", data=params)
+
+    if not result["success"]:
+        return {"success": False, "error": result["error"]}
+
+    api_data = result["data"]
+    if api_data.get("code") != 200:
+        return {"success": False, "error": f"接口返回异常，状态码：{api_data.get('code')}"}
+
+    # 提取评论数据
+    comments_data = api_data.get("comments", [])
+    total = api_data.get("total", 0)
+
+    # 简化评论内容（可选，便于直接使用）
+    simplified_comments = []
+    for c in comments_data:
+        simplified_comments.append({
+            "comment_id": c.get("commentId"),
+            "user_id": c.get("user", {}).get("userId"),
+            "nickname": c.get("user", {}).get("nickname"),
+            "avatar": c.get("user", {}).get("avatarUrl"),
+            "content": c.get("content"),
+            "time": c.get("time"),
+            "liked_count": c.get("likedCount"),
+            "reply_count": c.get("replyCount"),
+        })
+
+    return {
+        "success": True,
+        "data": api_data,
+        "comments": simplified_comments,
+        "total": total
+    }
+def get_song_comments_by_name(song_name: str, artist: str = None) -> Dict:
+    """
+    根据歌曲名（可选歌手名）搜索歌曲，返回第一首的评论，并附候选列表。
+    :param song_name: 歌曲名称（必选）
+    :param artist: 歌手名称（可选），提供后可提高匹配准确性
+    :return: {
+        "success": bool,
+        "song_id": int,
+        "song_name": str,
+        "artist": str,          # 实际匹配到的歌手
+        "comments": List[dict],  # 评论列表
+        "total": int,            # 总评论数
+        "candidates": List[dict],# 候选歌曲列表（供人工选择）
+        "error": str (可选)
+    }
+    """
+    if not song_name:
+        return {"success": False, "error": "歌曲名称不能为空"}
+
+    # 拼接关键词，如果提供歌手则加上
+    keywords = f"{artist} {song_name}" if artist else song_name
+    search_params = {
+        "keywords": keywords,
+        "type": 1,
+        "limit": 5,
+        "offset": 0
+    }
+    search_res = _request_api("/search", method="GET", data=search_params)
+    if not search_res["success"]:
+        return {"success": False, "error": search_res["error"]}
+
+    songs = search_res["data"].get("result", {}).get("songs", [])
+    if not songs:
+        return {"success": False, "error": "未找到相关歌曲"}
+
+    # 构建候选列表
+    candidates = []
+    for s in songs:
+        candidates.append({
+            "id": s.get("id"),
+            "name": s.get("name"),
+            "artists": [a.get("name") for a in s.get("artists", [])],
+            "album": s.get("album", {}).get("name")
+        })
+
+    # 取第一首获取评论
+    first = songs[0]
+    song_id = first.get("id")
+    if not song_id:
+        return {"success": False, "error": "搜索结果中缺少歌曲ID"}
+
+    # 调用评论接口
+    comment_params = {"id": song_id, "limit": 500, "offset": 0}
+    comment_res = _request_api("/comment/music", method="GET", data=comment_params)
+    if not comment_res["success"]:
+        return {"success": False, "error": comment_res["error"]}
+
+    api_data = comment_res["data"]
+    if api_data.get("code") != 200:
+        return {"success": False, "error": f"评论接口异常，状态码：{api_data.get('code')}"}
+
+    # 处理评论
+    comments_data = api_data.get("comments", [])
+    simplified = []
+    for c in comments_data:
+        simplified.append({
+            "comment_id": c.get("commentId"),
+            "user_id": c.get("user", {}).get("userId"),
+            "nickname": c.get("user", {}).get("nickname"),
+            "avatar": c.get("user", {}).get("avatarUrl"),
+            "content": c.get("content"),
+            "time": c.get("time"),
+            "liked_count": c.get("likedCount"),
+            "reply_count": c.get("replyCount"),
+        })
+
+    return {
+        "success": True,
+        "song_id": song_id,
+        "song_name": first.get("name"),
+        "artist": ", ".join([a.get("name") for a in first.get("artists", [])]),
+        "comments": simplified,
+        "total": api_data.get("total", 0),
+        "candidates": candidates
+    }
 if __name__ == '__main__':
-    # 示例调用（可选，但会触发存储）
-    result = search_song("海阔天空")
-    print(result)
+    result = get_song_comments_by_id(186016)
+    if result["success"]:
+        print(f"总评论数：{result['total']}")
+        for comment in result["comments"]:
+            print(f"{comment['nickname']}: {comment['content']}")
+    else:
+        print("获取评论失败：", result["error"])
+    results = get_song_comments_by_name("晴天", artist="周杰伦")
+    if results["success"]:
+        print(f"总评论数：{results['total']}")
+        for comment in results["comments"]:
+            print(f"{comment['nickname']}: {comment['content']}")
+    else:
+        print("获取评论失败：", results["error"])
