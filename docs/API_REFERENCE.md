@@ -1,7 +1,7 @@
 # AI Knowledge Base Platform API 参考
 
 - 版本: `0.1.0`
-- 生成时间(UTC): `2026-03-10 06:34:33Z`
+- 生成时间(UTC): `2026-03-12 10:12:00Z`
 - 来源: FastAPI OpenAPI (`app.main:app.openapi()`) 自动生成
 
 ## 更新方式
@@ -88,7 +88,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/asr/transcribe" \
 
 ## `POST /api/v1/chat/completions`
 - 名称: `Chat Completions`
-- 说明: 主聊天接口（支持知识检索/多轮上下文/快捷流程）。
+- 说明: 主聊天接口（支持知识检索/多轮上下文/网易云优先混合链路/快捷流程）。
 - 认证: 是（Bearer Token）
 - 响应码: `200, 422`
 
@@ -117,6 +117,32 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
   }'
 ```
 
+调用示例（网易云优先混合链路）：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3.5-plus",
+    "messages": [{"role": "user", "content": "帮我查周杰伦最近热门歌曲并结合知识库给出推荐理由"}],
+    "conversation_id": "conv-music-001",
+    "knowledge_base_ids": [1],
+    "enable_question_rewrite": true,
+    "enable_llm_enhancement": true,
+    "enable_followup_guidance": true,
+    "stream": false
+  }'
+```
+
+网易云优先链路行为（已实现）：
+
+- 系统先分析问题是否属于网易云能力范围（歌曲/歌词/专辑/歌手/联想/相似推荐）。
+- 命中后优先调用 `netease_*` 工具，并默认开启 `auto_ingest_to_kb=true`（若会话中有可用知识库则自动入库并向量化）。
+- 入库成功后立即执行知识库检索，返回带引用的 RAG 结果；若开启 `enable_llm_enhancement`，答案会进一步润色。
+- 若网易云工具没有可匹配方法或调用失败，自动回退到“知识库检索 -> 通用大模型回答”。
+- 若无可用知识库，则直接基于网易云工具结果生成/美化回答。
+
 模块二扩展参数：
 
 - `knowledge_base_ids`: 多知识库检索列表；和 `knowledge_base_id` 都不传时，默认检索当前用户全部可见知识库。
@@ -132,6 +158,18 @@ curl -X POST "http://127.0.0.1:8000/api/v1/chat/completions" \
 
 - `tools`: OpenAI 风格工具定义数组（`type=function`，携带 `name/description/parameters`）。
 - `tool_choice`: 工具选择策略（`auto/none/required` 或指定工具对象）。
+- `knowledge_base_ids`: 在网易云工具自动入库场景下，优先使用列表第一个知识库作为入库与后续检索目标。
+- `enable_llm_enhancement`: 在网易云工具返回后，用于控制是否执行答案美化与整合输出。
+
+内置网易云工具（模块五）：
+
+- `netease_search_song`: 搜索歌曲。
+- `netease_get_song_lyric`: 获取歌词。
+- `netease_get_album_detail`: 获取专辑详情。
+- `netease_get_artist_info`: 获取歌手信息。
+- `netease_get_similar_songs`: 获取相似歌曲。
+- `netease_search_suggest`: 获取搜索联想。
+- `netease_get_song_artists`: 根据歌曲ID列表查询歌手。
 
 模块六扩展参数与行为：
 
@@ -404,15 +442,156 @@ curl -X PUT "http://127.0.0.1:8000/api/v1/chat/rules/refusal" \
 
 ## `GET /api/v1/knowledge-bases/`
 - 名称: `List Kb`
-- 说明: 查询当前用户可见的知识库列表。
+- 说明: 查询当前用户可见的知识库列表（支持筛选与统计字段）。
 - 认证: 是（Bearer Token）
-- 响应码: `200`
+- 响应码: `200, 422`
+
+筛选参数（Query）：
+
+- `name`: 按名称模糊匹配。
+- `department`: 按部门精确匹配。
+- `status`: 状态筛选（`active/archived/deleted`）。
+- `created_after`: 创建时间起点（ISO8601）。
+- `created_before`: 创建时间终点（ISO8601）。
+- `include_deleted`: 是否包含逻辑删除数据（默认 `false`）。
+
+关键返回字段：
+
+- `owner_name`: 负责人名称。
+- `department`: 所属部门。
+- `status`: 状态（`active/archived/deleted`）。
+- `document_count`: 文档数量统计。
+- `vector_count`: 向量数量统计（来自 Chroma）。
+- `deleted_at`: 逻辑删除时间（仅删除后有值）。
 
 调用示例：
 
 ```bash
 curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/" \
+  -G \
+  --data-urlencode "name=音乐" \
+  --data-urlencode "department=内容部" \
+  --data-urlencode "status=active" \
   -H "Authorization: Bearer <TOKEN>"
+```
+
+## `POST /api/v1/knowledge-bases/`
+- 名称: `Create Kb`
+- 说明: 创建知识库（会创建并关联 Chroma collection，支持部门/负责人/Embedding 模型）。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 422`
+
+请求体字段：
+
+- `name`: 知识库名称（必填）。
+- `description`: 描述（可选）。
+- `department`: 所属部门（可选）。
+- `owner_name`: 负责人名称（可选，默认当前用户）。
+- `embedding_model_name`: Embedding 模型（可选，默认全局模型）。
+- `chroma_collection_name`: 自定义 collection 名称（可选，不传则自动生成）。
+
+调用示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/knowledge-bases/" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "音乐知识库",
+    "description": "存放歌曲/歌手/曲风资料",
+    "department": "内容部",
+    "owner_name": "小王",
+    "embedding_model_name": "bge-base-zh-v1.5",
+    "chroma_collection_name": "kb_music_docs"
+  }'
+```
+
+## `PATCH /api/v1/knowledge-bases/{knowledge_base_id}`
+- 名称: `Update Kb`
+- 说明: 更新知识库元信息（名称、描述、负责人、部门、Embedding 模型、状态）。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 404, 422`
+
+说明：
+
+- 切换 `embedding_model_name` 时会更新知识库配置与 collection 元数据，不会删除已有向量数据。
+
+调用示例：
+
+```bash
+curl -X PATCH "http://127.0.0.1:8000/api/v1/knowledge-bases/1" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "音乐知识库-新版",
+    "description": "更新后的说明",
+    "department": "产品与内容中心",
+    "owner_name": "小李",
+    "embedding_model_name": "bge-small-zh-v1.5",
+    "status": "archived"
+  }'
+```
+
+## `DELETE /api/v1/knowledge-bases/{knowledge_base_id}`
+- 名称: `Delete Kb`
+- 说明: 删除知识库，支持逻辑删除与物理删除。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 404, 409, 422`
+
+Query 参数：
+
+- `mode`: 删除模式（`logical` 或 `physical`，默认 `logical`）。
+
+说明：
+
+- `logical`：仅将状态置为 `deleted`，可用于后续恢复。
+- `physical`：会删除 Chroma collection、本地元数据文件和数据库记录；删除前会校验外部引用（如文档、聊天日志），存在引用会返回 `409`。
+
+调用示例（逻辑删除）：
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/v1/knowledge-bases/1?mode=logical" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+调用示例（物理删除）：
+
+```bash
+curl -X DELETE "http://127.0.0.1:8000/api/v1/knowledge-bases/1?mode=physical" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+## `POST /api/v1/knowledge-bases/{knowledge_base_id}/clone`
+- 名称: `Clone Kb`
+- 说明: 克隆指定知识库，支持复制文档记录和向量数据。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 404, 422`
+
+请求体字段：
+
+- `name`: 新知识库名称（必填）。
+- `description`: 新描述（可选，不传则沿用源库）。
+- `department`: 新部门（可选，不传则沿用源库）。
+- `owner_name`: 新负责人（可选，不传则沿用源库）。
+- `embedding_model_name`: 新模型（可选，不传则沿用源库）。
+- `include_documents`: 是否复制文档记录（默认 `true`）。
+- `include_vectors`: 是否复制向量数据（默认 `true`）。
+
+调用示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/knowledge-bases/1/clone" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "音乐知识库-克隆副本",
+    "description": "用于实验的新副本",
+    "department": "AI创新组",
+    "owner_name": "小赵",
+    "embedding_model_name": "bge-base-zh-v1.5",
+    "include_documents": true,
+    "include_vectors": true
+  }'
 ```
 
 ## `GET /api/v1/knowledge-bases/documents/{document_id}/preview`
@@ -426,26 +605,6 @@ curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/" \
 ```bash
 curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/documents/1/preview" \
   -H "Authorization: Bearer <TOKEN>"
-```
-
-## `POST /api/v1/knowledge-bases/`
-- 名称: `Create Kb`
-- 说明: 创建知识库（会关联向量库 collection）。
-- 认证: 是（Bearer Token）
-- 响应码: `200, 422`
-
-调用示例：
-
-```bash
-curl -X POST "http://127.0.0.1:8000/api/v1/knowledge-bases/" \
-  -H "Authorization: Bearer <TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "产品文档库",
-    "description": "存放FAQ和手册",
-    "embedding_model_name": "bge-base-zh-v1.5",
-    "chroma_collection_name": "kb_product_docs"
-  }'
 ```
 
 ## `GET /api/v1/users/admin/ping`
@@ -506,7 +665,7 @@ curl -X POST "http://127.0.0.1:8000/v1/chat/completions" \
 
 ## `POST /chat/completions`
 - 名称: `Unified Chat Completions`
-- 说明: 模块五统一入口（OpenAI 风格，支持智能路由、工具调用、流式响应）。
+- 说明: 模块五统一入口（OpenAI 风格，支持智能路由、工具调用、网易云优先混合链路、流式响应）。
 - 认证: 是（Bearer Token）
 - 响应码: `200, 401, 422`
 
@@ -537,6 +696,27 @@ curl -X POST "http://127.0.0.1:8000/chat/completions" \
     "stream": false
   }'
 ```
+
+调用示例（网易云优先 + 自动入库 + 检索增强）：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/chat/completions" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen-3.5-plus",
+    "messages": [{"role": "user", "content": "查周杰伦的热门歌并给我推荐三首，结合我知识库里的风格偏好"}],
+    "knowledge_base_ids": [1],
+    "tool_choice": "auto",
+    "stream": false
+  }'
+```
+
+统一入口链路说明：
+
+- 音乐相关问题优先尝试 `netease_*` 工具。
+- 工具结果可自动向量入库（有可用知识库时）。
+- 随后进入知识库检索与答案增强；失败则自动回退到知识库/通用大模型路径。
 
 会话持久化说明（模块五 INT-005）：
 

@@ -13,3 +13,139 @@ tools:
       required:
         - dataset_ref
         - question
+
+  - name: netease_search_song
+    description: 网易云搜索歌曲（支持歌名、艺人名、关键词）。
+    args_schema:
+      type: object
+      properties:
+        keyword:
+          type: string
+          description: 搜索关键词（如 周杰伦 稻香）
+        limit:
+          type: integer
+          description: 返回条数，1-30
+          default: 10
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - keyword
+
+  - name: netease_get_song_lyric
+    description: 根据歌曲ID获取网易云歌词。
+    args_schema:
+      type: object
+      properties:
+        song_id:
+          type: integer
+          description: 歌曲ID
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - song_id
+
+  - name: netease_get_album_detail
+    description: 根据专辑ID获取网易云专辑详情与曲目。
+    args_schema:
+      type: object
+      properties:
+        album_id:
+          type: integer
+          description: 专辑ID
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - album_id
+
+  - name: netease_get_artist_info
+    description: 根据歌手ID获取网易云歌手详情。
+    args_schema:
+      type: object
+      properties:
+        singer_id:
+          type: integer
+          description: 歌手ID
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - singer_id
+
+  - name: netease_get_similar_songs
+    description: 根据歌曲ID获取网易云相似歌曲。
+    args_schema:
+      type: object
+      properties:
+        song_id:
+          type: integer
+          description: 歌曲ID
+        limit:
+          type: integer
+          description: 返回条数，1-30
+          default: 10
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - song_id
+
+  - name: netease_search_suggest
+    description: 网易云搜索联想建议（歌曲/专辑等）。
+    args_schema:
+      type: object
+      properties:
+        keywords:
+          type: string
+          description: 联想关键词
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - keywords
+
+  - name: netease_get_song_artists
+    description: 根据歌曲ID列表查询歌手信息。
+    args_schema:
+      type: object
+      properties:
+        song_ids:
+          type: array
+          items:
+            type: integer
+          description: 歌曲ID数组
+        auto_ingest_to_kb:
+          type: boolean
+          description: 是否自动写入知识库向量库
+          default: false
+        knowledge_base_id:
+          type: integer
+          description: 目标知识库ID（可选）
+      required:
+        - song_ids

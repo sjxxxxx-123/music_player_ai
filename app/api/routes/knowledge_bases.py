@@ -1,19 +1,36 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import datetime
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.knowledge_base import (
+    DocumentDeleteResponse,
     DocumentPreviewResponse,
+    DocumentRead,
+    KnowledgeBaseCloneRequest,
     KnowledgeBaseCreate,
+    KnowledgeBaseDeleteResponse,
+    KnowledgeBaseListQuery,
     KnowledgeBaseRead,
+    KnowledgeBaseUpdate,
+)
+from app.services.document_service import (
+    delete_document,
+    list_documents,
+    upload_document,
 )
 from app.services.knowledge_base_service import (
     build_document_preview_text,
+    clone_knowledge_base,
     create_knowledge_base,
+    delete_knowledge_base,
     get_document_for_user,
     list_knowledge_bases,
+    update_knowledge_base,
 )
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -25,17 +42,99 @@ def create_kb(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> KnowledgeBaseRead:
-    knowledge_base = create_knowledge_base(db, payload, owner_id=current_user.id)
-    return KnowledgeBaseRead.model_validate(knowledge_base)
+    return create_knowledge_base(
+        db,
+        payload,
+        owner_id=current_user.id,
+        owner_name=current_user.username,
+    )
 
 
 @router.get("/", response_model=list[KnowledgeBaseRead])
 def list_kb(
+    name: str | None = Query(default=None, description="按名称模糊筛选"),
+    department: str | None = Query(default=None, description="按部门精确筛选"),
+    status_filter: Literal["active", "archived", "deleted"] | None = Query(
+        default=None,
+        alias="status",
+        description="按状态筛选：active/archived/deleted",
+    ),
+    created_after: datetime | None = Query(default=None, description="创建时间起点（ISO8601）"),
+    created_before: datetime | None = Query(default=None, description="创建时间终点（ISO8601）"),
+    include_deleted: bool = Query(default=False, description="是否包含逻辑删除数据"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> list[KnowledgeBaseRead]:
-    rows = list_knowledge_bases(db, current_user_id=current_user.id, current_role=current_user.role)
-    return [KnowledgeBaseRead.model_validate(item) for item in rows]
+    query = KnowledgeBaseListQuery(
+        name=name,
+        department=department,
+        status=status_filter,
+        created_after=created_after,
+        created_before=created_before,
+        include_deleted=include_deleted,
+    )
+    return list_knowledge_bases(
+        db,
+        current_user_id=current_user.id,
+        current_role=current_user.role,
+        query=query,
+    )
+
+
+@router.patch("/{knowledge_base_id}", response_model=KnowledgeBaseRead)
+def update_kb(
+    knowledge_base_id: int,
+    payload: KnowledgeBaseUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> KnowledgeBaseRead:
+    try:
+        return update_knowledge_base(
+            db,
+            kb_id=knowledge_base_id,
+            payload=payload,
+            current_user=current_user,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.delete("/{knowledge_base_id}", response_model=KnowledgeBaseDeleteResponse)
+def delete_kb(
+    knowledge_base_id: int,
+    mode: Literal["logical", "physical"] = Query(default="logical", description="删除模式：logical/physical"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> KnowledgeBaseDeleteResponse:
+    try:
+        return delete_knowledge_base(
+            db,
+            kb_id=knowledge_base_id,
+            mode=mode,
+            current_user=current_user,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        status_code = status.HTTP_409_CONFLICT if "外部引用" in detail else status.HTTP_404_NOT_FOUND
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+@router.post("/{knowledge_base_id}/clone", response_model=KnowledgeBaseRead)
+def clone_kb(
+    knowledge_base_id: int,
+    payload: KnowledgeBaseCloneRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> KnowledgeBaseRead:
+    try:
+        return clone_knowledge_base(
+            db,
+            source_kb_id=knowledge_base_id,
+            payload=payload,
+            current_user=current_user,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.get("/documents/{document_id}/preview", response_model=DocumentPreviewResponse)
@@ -56,3 +155,76 @@ def preview_document(
         preview_text=build_document_preview_text(document),
         preview_url=f"/api/v1/knowledge-bases/documents/{document.id}/preview",
     )
+
+
+@router.post("/{knowledge_base_id}/documents", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
+async def upload_document_to_kb(
+    knowledge_base_id: int,
+    file: UploadFile = File(..., description="待上传文件（pdf/txt/md/docx）"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentRead:
+    """上传文档到指定知识库，自动解析分块并写入向量库。"""
+    # 权限校验：非 admin 只能操作自己的知识库
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    try:
+        doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return DocumentRead.model_validate(doc)
+
+
+@router.get("/{knowledge_base_id}/documents", response_model=list[DocumentRead])
+def list_documents_in_kb(
+    knowledge_base_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[DocumentRead]:
+    """列出知识库中所有文档。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    docs = list_documents(db=db, kb_id=knowledge_base_id)
+    return [DocumentRead.model_validate(d) for d in docs]
+
+
+@router.delete("/{knowledge_base_id}/documents/{document_id}", response_model=DocumentDeleteResponse)
+def delete_document_from_kb(
+    knowledge_base_id: int,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentDeleteResponse:
+    """删除知识库中指定文档，同步清理向量。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    deleted = delete_document(db=db, kb_id=knowledge_base_id, doc_id=document_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+
+    return DocumentDeleteResponse(document_id=document_id, success=True)

@@ -114,6 +114,24 @@ def _to_int(value) -> int | None:
         return None
 
 
+_NETEASE_KEYWORDS = ["网易云", "音乐", "歌曲", "歌单", "歌手", "专辑", "歌词", "搜歌", "听歌", "周杰伦"]
+
+
+def _is_netease_question(text: str) -> bool:
+    lowered = text.lower()
+    return any(item in lowered for item in _NETEASE_KEYWORDS)
+
+
+def _first_positive_int_from_text(text: str) -> int | None:
+    matched = re.search(r"(\d{2,})", text)
+    if not matched:
+        return None
+    value = _to_int(matched.group(1))
+    if value is None or value <= 0:
+        return None
+    return value
+
+
 def _source_preview_url(source: SourceItem) -> str | None:
     value = source.metadata.get("preview_url")
     if isinstance(value, str) and value.strip():
@@ -287,6 +305,34 @@ def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, d
     if dataset_ref and "pandas_analyzer" in tool_names and any(item in lowered for item in data_keywords):
         return "pandas_analyzer", {"dataset_ref": dataset_ref, "question": question}
 
+    if any(item in lowered for item in _NETEASE_KEYWORDS):
+        maybe_id = _first_positive_int_from_text(question)
+
+        if "netease_get_song_lyric" in tool_names and any(item in lowered for item in ["歌词", "lyric"]):
+            if maybe_id is not None:
+                return "netease_get_song_lyric", {"song_id": maybe_id}
+
+        if "netease_get_album_detail" in tool_names and any(item in lowered for item in ["专辑", "album"]):
+            if maybe_id is not None:
+                return "netease_get_album_detail", {"album_id": maybe_id}
+
+        if "netease_get_artist_info" in tool_names and any(item in lowered for item in ["歌手", "艺人", "artist"]):
+            if maybe_id is not None:
+                return "netease_get_artist_info", {"singer_id": maybe_id}
+
+        if "netease_get_similar_songs" in tool_names and any(item in lowered for item in ["相似", "类似", "推荐"]):
+            if maybe_id is not None:
+                return "netease_get_similar_songs", {"song_id": maybe_id}
+
+        if "netease_search_suggest" in tool_names and any(item in lowered for item in ["联想", "建议", "suggest"]):
+            return "netease_search_suggest", {"keywords": question}
+
+        if "netease_search_song" in tool_names:
+            args = {"keyword": question}
+            if state.get("knowledge_bases"):
+                args["knowledge_base_id"] = state["knowledge_bases"][0].id
+            return "netease_search_song", args
+
     return None, {}
 
 
@@ -386,6 +432,17 @@ def _intent_node(state: AgentState) -> AgentState:
 
         if force_tool:
             resolved_intent = "tool_use"
+
+        if _is_netease_question(state["corrected_question"]):
+            has_netease_tool = any(
+                isinstance(t, dict)
+                and isinstance(t.get("function"), dict)
+                and isinstance(t.get("function", {}).get("name"), str)
+                and str(t.get("function", {}).get("name", "")).startswith("netease_")
+                for t in openai_tools
+            )
+            if has_netease_tool:
+                resolved_intent = "tool_use"
 
     state["intent"] = resolved_intent
     state["recognized_intent"] = result.intent
@@ -554,6 +611,20 @@ def _knowledge_node(state: AgentState) -> AgentState:
 
 
 def _tool_use_node(state: AgentState) -> AgentState:
+    def _fallback_to_knowledge_then_general(reason: str) -> AgentState:
+        note_prefix = f"## 路由说明\n{reason}\n\n"
+        if state.get("knowledge_bases"):
+            kb_state = _knowledge_node(state)
+            if kb_state.get("sources"):
+                kb_state["answer_markdown"] = note_prefix + kb_state["answer_markdown"]
+                return kb_state
+        general_state = _general_node(state)
+        general_state["answer_markdown"] = note_prefix + general_state["answer_markdown"]
+        return general_state
+
+    question = state["corrected_question"]
+    is_netease_query = _is_netease_question(question)
+
     state["citations"] = []
     state["sources"] = []
     state["top_similarity_score"] = None
@@ -566,6 +637,9 @@ def _tool_use_node(state: AgentState) -> AgentState:
         picked_name, picked_args = _rule_pick_tool(state, tools)
 
     if not picked_name:
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general("未匹配到可执行的网易云接口方法，已回退到知识库/大模型路径。")
+
         state["tool_calls"] = []
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 工具路由\n未匹配到可执行工具，已回退到通用对话流程。",
@@ -588,7 +662,19 @@ def _tool_use_node(state: AgentState) -> AgentState:
     }
     state["tool_calls"] = [tool_call]
 
+    parsed_arguments = parse_tool_arguments(tool_call["function"]["arguments"])
+    is_netease_tool = picked_name.startswith("netease_")
+    if is_netease_tool:
+        parsed_arguments.setdefault("auto_ingest_to_kb", True)
+        if "knowledge_base_id" not in parsed_arguments and state.get("knowledge_bases"):
+            parsed_arguments["knowledge_base_id"] = state["knowledge_bases"][0].id
+
     if not tool_registry.has_tool(picked_name):
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general(
+                f"路由到了工具 `{picked_name}`，但该工具未注册，已回退到知识库/大模型路径。"
+            )
+
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 工具调用规划\n"
             f"已生成工具调用：`{picked_name}`，但该工具未在平台注册中心中找到可执行定义。\n"
@@ -604,12 +690,94 @@ def _tool_use_node(state: AgentState) -> AgentState:
     try:
         execution = tool_registry.execute(
             name=picked_name,
-            arguments=parse_tool_arguments(tool_call["function"]["arguments"]),
+            arguments=parsed_arguments,
             question=state["corrected_question"],
             dataset_ref=state.get("dataset_ref"),
             model=state["model"],
             temperature=state["temperature"],
+            db=state["db"],
+            knowledge_bases=state.get("knowledge_bases", []),
         )
+
+        if is_netease_tool:
+            tool_markdown = str(execution.get("output_markdown") or "## 网易云工具执行结果\n执行完成。")
+            tool_markdown = _normalize_markdown(tool_markdown)
+
+            if state.get("knowledge_bases"):
+                raw_tool_result = json.dumps(execution.get("result", {}), ensure_ascii=False)
+                state["user_question"] = (
+                    state["user_question"]
+                    + "\n\n请结合以下网易云实时结果进行知识库检索并回答：\n"
+                    + raw_tool_result[:1500]
+                )
+
+                kb_state = _knowledge_node(state)
+                if kb_state.get("sources"):
+                    kb_state["answer_markdown"] = "## 网易云实时结果\n" + tool_markdown + "\n\n" + kb_state[
+                        "answer_markdown"
+                    ]
+                    return kb_state
+
+                # 知识库没有命中时，直接回退到大模型生成
+                general_state = _general_node(state)
+                general_state["answer_markdown"] = (
+                    "## 网易云实时结果\n"
+                    + tool_markdown
+                    + "\n\n"
+                    + general_state["answer_markdown"]
+                )
+                return general_state
+
+            # 无可用知识库时，直接基于工具结果生成答案
+            if state["enable_llm_enhancement"] and llm_gateway.enabled:
+                prompt = [
+                    {
+                        "role": "system",
+                        "content": "你是音乐问答助手。请基于给定工具结果，用中文Markdown给出精炼且可执行的回答。",
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"用户问题：{question}\n\n"
+                            "工具结果(JSON)：\n"
+                            + json.dumps(execution.get("result", {}), ensure_ascii=False)
+                        ),
+                    },
+                ]
+                try:
+                    enhanced = llm_gateway.generate(
+                        prompt,
+                        model=state["model"],
+                        temperature=state["temperature"],
+                        timeout_seconds=state["answer_generation_timeout_seconds"],
+                    )
+                except OperationTimeoutError:
+                    enhanced = ""
+
+                if enhanced and not enhanced.startswith("当前未配置外部 LLM"):
+                    state["answer_markdown"] = _build_markdown_with_followups(
+                        "## 网易云实时结果\n"
+                        + tool_markdown
+                        + "\n\n## 美化回答\n"
+                        + _normalize_markdown(enhanced),
+                        (
+                            ["要不要我把结果结构化成表格？", "是否需要推荐相似歌曲？", "是否保存到知识库供后续检索？"]
+                            if state["enable_followup_guidance"]
+                            else []
+                        ),
+                    )
+                    return state
+
+            state["answer_markdown"] = _build_markdown_with_followups(
+                "## 网易云实时结果\n" + tool_markdown,
+                (
+                    ["要不要我继续检索你本地知识库？", "是否需要我推荐相似歌曲？", "要不要把结果写入知识库？"]
+                    if state["enable_followup_guidance"]
+                    else []
+                ),
+            )
+            return state
+
         answer = execution.get("output_markdown") or "## 工具执行结果\n执行完成。"
         state["answer_markdown"] = _build_markdown_with_followups(
             str(answer),
@@ -620,6 +788,9 @@ def _tool_use_node(state: AgentState) -> AgentState:
             ),
         )
     except ToolExecutionError as exc:
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general(f"网易云工具调用失败：{exc}。已回退到知识库/大模型路径。")
+
         state["answer_markdown"] = _build_markdown_with_followups(
             f"## 工具执行失败\n{exc}",
             (

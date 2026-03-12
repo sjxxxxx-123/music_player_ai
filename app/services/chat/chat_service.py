@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from sqlalchemy.orm import Session
+
 from app.core.config import settings
+from app.models.chat_log import ChatLog
 from app.schemas.chat import (
     ChatCompletionRequest,
     ChatMessage,
@@ -80,7 +83,7 @@ def _effective_conversation_config(
     )
 
 
-def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> dict:
+def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id: int) -> dict:
     conversation_id = payload.conversation_id or uuid4().hex
     scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
 
@@ -126,6 +129,11 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
             sources=[],
             top_similarity_score=None,
         )
+        try:
+            db.add(ChatLog(user_id=user_id, knowledge_base_id=None, question=merged_question, answer=direct_answer))
+            db.commit()
+        except Exception:
+            db.rollback()
         return {
             "conversation_id": conversation_id,
             "route": input_decision.route,
@@ -198,6 +206,12 @@ def handle_chat_completion(db, payload: ChatCompletionRequest, user_id: int) -> 
         sources=result["sources"],
         top_similarity_score=result.get("top_similarity_score"),
     )
+    try:
+        primary_kb_id = selected_kb_ids[0] if selected_kb_ids else None
+        db.add(ChatLog(user_id=user_id, knowledge_base_id=primary_kb_id, question=merged_question, answer=filtered_answer))
+        db.commit()
+    except Exception:
+        db.rollback()
 
     return {
         "conversation_id": conversation_id,

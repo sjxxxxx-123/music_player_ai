@@ -416,3 +416,51 @@ def get_feedback_stats(
         user_id=current_user.id,
         conversation_id=conversation_id,
     )
+
+
+# ---------------------------------------------------------------------------
+# 聊天记录查询（仅管理员）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/logs", dependencies=[Depends(require_roles(UserRole.admin))])
+def list_chat_logs(
+    user_id: int | None = None,
+    knowledge_base_id: int | None = None,
+    keyword: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """查询聊天记录（仅管理员可访问）。
+
+    支持按用户、知识库、关键词筛选，支持分页。
+    """
+    from datetime import datetime
+
+    from sqlalchemy import select, or_
+    from app.models.chat_log import ChatLog
+
+    stmt = select(ChatLog)
+    if user_id is not None:
+        stmt = stmt.where(ChatLog.user_id == user_id)
+    if knowledge_base_id is not None:
+        stmt = stmt.where(ChatLog.knowledge_base_id == knowledge_base_id)
+    if keyword:
+        kw = f"%{keyword}%"
+        stmt = stmt.where(or_(ChatLog.question.ilike(kw), ChatLog.answer.ilike(kw)))
+
+    stmt = stmt.order_by(ChatLog.created_at.desc()).offset(offset).limit(min(limit, 200))
+    rows = list(db.scalars(stmt).all())
+
+    return [
+        {
+            "id": row.id,
+            "user_id": row.user_id,
+            "knowledge_base_id": row.knowledge_base_id,
+            "question": row.question,
+            "answer": row.answer,
+            "created_at": row.created_at.isoformat() if isinstance(row.created_at, datetime) else str(row.created_at),
+        }
+        for row in rows
+    ]

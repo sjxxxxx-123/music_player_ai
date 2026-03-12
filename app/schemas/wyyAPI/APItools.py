@@ -2,25 +2,204 @@ import os
 import requests
 import time
 import pickle
+import json
+import hashlib
+import re
 from typing import Dict, Any, Optional, List
 import pymysql
+from urllib.parse import unquote, urlparse
+from uuid import uuid4
+from datetime import datetime, timezone
+
+from dotenv import load_dotenv
+
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, "..", "..", ".."))
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+
+
+def _db_config_from_project_url() -> Dict[str, Any] | None:
+    """Prefer the same DB connection used by the main project config."""
+    try:
+        from app.core.config import settings  # Lazy import to avoid hard failure when used standalone.
+
+        db_url = settings.database.url
+    except Exception:
+        return None
+
+    parsed = urlparse(db_url)
+    if not parsed.scheme.startswith("mysql"):
+        return None
+
+    db_name = parsed.path.lstrip("/")
+    if not db_name:
+        return None
+
+    return {
+        "host": parsed.hostname or "localhost",
+        "port": parsed.port or 3306,
+        "user": unquote(parsed.username or "root"),
+        "password": unquote(parsed.password or ""),
+        "database": db_name,
+        "charset": "utf8mb4",
+    }
+
+
+def _build_db_config() -> Dict[str, Any]:
+    project_db = _db_config_from_project_url()
+    if project_db is None:
+        project_db = {
+            "host": "localhost",
+            "port": 3306,
+            "user": "root",
+            "password": "123456",
+            "database": "music",
+            "charset": "utf8mb4",
+        }
+
+    # Allow explicit env overrides when provided.
+    return {
+        "host": os.getenv("DB_HOST", project_db["host"]),
+        "port": int(os.getenv("DB_PORT", project_db["port"])),
+        "user": os.getenv("DB_USER", project_db["user"]),
+        "password": os.getenv("DB_PASSWORD", project_db["password"]),
+        "database": os.getenv("DB_NAME", project_db["database"]),
+        "charset": os.getenv("DB_CHARSET", "utf8mb4"),
+    }
 
 # 配置保持不变
-DB_CONFIG = {
-    'host': os.getenv('DB_HOST', 'localhost'),
-    'port': int(os.getenv('DB_PORT', 3306)),
-    'user': os.getenv('DB_USER', 'root'),
-    'password': os.getenv('DB_PASSWORD', '024513'),
-    'database': os.getenv('DB_NAME', 'music'),
-    'charset': 'utf8mb4'
-}
+DB_CONFIG = _build_db_config()
 
 def get_db_connection():
     return pymysql.connect(**DB_CONFIG)
 
-BASE_URL = "http://localhost:3000"
+BASE_URL = (
+    os.getenv("WYY_API_BASE_URL")
+    or os.getenv("NETEASE_API_BASE_URL")
+    or "http://localhost:3000"
+)
 GLOBAL_COOKIE = ""
-COOKIE_FILE = "netease_cookie.pkl"
+COOKIE_FILE = os.getenv("NETEASE_COOKIE_FILE") or os.path.join(CURRENT_DIR, "netease_cookie.pkl")
+KB_META_DIR = os.path.join(PROJECT_ROOT, "data", "knowledge_bases", "metadata")
+
+
+def _ensure_kb_meta_dir() -> None:
+    os.makedirs(KB_META_DIR, exist_ok=True)
+
+
+def _kb_meta_path(kb_id: int) -> str:
+    _ensure_kb_meta_dir()
+    return os.path.join(KB_META_DIR, f"{kb_id}.json")
+
+
+def _load_kb_meta(kb_id: int, owner_name: str = "") -> Dict[str, Any]:
+    path = _kb_meta_path(kb_id)
+    default = {
+        "department": None,
+        "owner_name": owner_name,
+        "status": "active",
+        "deleted_at": None,
+    }
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict):
+            default.update(payload)
+    except Exception:
+        pass
+    return default
+
+
+def _save_kb_meta(kb_id: int, payload: Dict[str, Any]) -> None:
+    path = _kb_meta_path(kb_id)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def _slugify(value: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip()).strip("-").lower()
+    if not normalized:
+        normalized = hashlib.md5(value.encode("utf-8")).hexdigest()[:10]
+    normalized = re.sub(r"-+", "-", normalized)
+    return normalized[:30]
+
+
+def _gen_collection_name(kb_name: str) -> str:
+    # Chroma collection naming constraints require ASCII-friendly identifiers.
+    return f"kb-{_slugify(kb_name)}-{uuid4().hex[:8]}"
+
+
+def _get_chroma_client():
+    from app.core.chroma import get_chroma_client
+
+    return get_chroma_client()
+
+
+def _vector_count(collection_name: str) -> Optional[int]:
+    try:
+        collection = _get_chroma_client().get_collection(name=collection_name)
+        return int(collection.count())
+    except Exception:
+        return None
+
+
+def _build_kb_item(row: Dict[str, Any], doc_count: int = 0) -> Dict[str, Any]:
+    meta = _load_kb_meta(int(row["id"]), owner_name=row.get("owner_username") or "")
+    status = str(meta.get("status") or "active")
+    if status not in {"active", "archived", "deleted"}:
+        status = "active"
+
+    return {
+        "id": int(row["id"]),
+        "name": row.get("name"),
+        "description": row.get("description"),
+        "owner_id": int(row.get("owner_id") or 0),
+        "owner_name": meta.get("owner_name") or row.get("owner_username"),
+        "department": meta.get("department"),
+        "status": status,
+        "embedding_model_name": row.get("embedding_model_name"),
+        "chroma_collection_name": row.get("chroma_collection_name"),
+        "document_count": int(doc_count),
+        "vector_count": _vector_count(row.get("chroma_collection_name") or ""),
+        "created_at": str(row.get("created_at")),
+        "updated_at": str(row.get("updated_at")),
+        "deleted_at": meta.get("deleted_at"),
+    }
+
+
+def _count_documents(conn, kb_id: int) -> int:
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) AS c FROM documents WHERE knowledge_base_id = %s", (kb_id,))
+        row = cursor.fetchone()
+    return int((row or {}).get("c", 0))
+
+
+def _clone_collection_vectors(source_collection_name: str, target_collection_name: str) -> None:
+    client = _get_chroma_client()
+    source = client.get_collection(name=source_collection_name)
+    target = client.get_collection(name=target_collection_name)
+
+    offset = 0
+    batch_size = 200
+    while True:
+        data = source.get(limit=batch_size, offset=offset, include=["documents", "metadatas", "embeddings"])
+        ids = data.get("ids") or []
+        if not ids:
+            break
+
+        payload: Dict[str, Any] = {"ids": ids}
+        if data.get("documents") is not None:
+            payload["documents"] = data.get("documents")
+        if data.get("metadatas") is not None:
+            payload["metadatas"] = data.get("metadatas")
+        if data.get("embeddings") is not None:
+            payload["embeddings"] = data.get("embeddings")
+
+        target.add(**payload)
+        offset += len(ids)
 
 def save_cookie_to_file():
     """将Cookie保存到本地文件"""
@@ -65,17 +244,40 @@ def _request_api(path: str, method: str = "POST", data: Dict = None) -> Dict:
         resp.raise_for_status()
         return {"success": True, "data": resp.json()}
     except Exception as e:
-        return {"success": False, "error": str(e)}
+        response_data: Dict[str, Any] = {}
+        if isinstance(e, requests.RequestException) and getattr(e, "response", None) is not None:
+            try:
+                response_data = e.response.json()  # type: ignore[union-attr]
+            except Exception:
+                response_data = {
+                    "status_code": e.response.status_code,  # type: ignore[union-attr]
+                    "text": (e.response.text or "")[:300],  # type: ignore[union-attr]
+                }
+        return {"success": False, "error": str(e), "data": response_data}
+
+
+def _result_message(result: Dict[str, Any]) -> str:
+    data = result.get("data")
+    if isinstance(data, dict):
+        msg = data.get("msg") or data.get("message") or data.get("error")
+        if msg:
+            return str(msg)
+    return str(result.get("error") or "未知错误")
 
 def send_sms_captcha(phone: str) -> bool:
     """发送短信验证码"""
     result = _request_api("/captcha/sent", data={"phone": phone, "timestamp": int(time.time()*1000)})
-    if result["success"] and result["data"]["code"] == 200:
+    payload = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if result.get("success") and payload.get("code") == 200:
         print(f"✅ 验证码已发送到手机号 {phone}")
         return True
-    else:
-        print(f"❌ 发送验证码失败：{result['data'].get('msg', result['error'])}")
-        return False
+
+    print(f"❌ 发送验证码失败：{_result_message(result)}")
+    print(
+        "💡 请确认网易云 API 服务已启动，当前地址："
+        f"{BASE_URL}（可在 .env 中配置 WYY_API_BASE_URL）"
+    )
+    return False
 
 def login_by_captcha(phone: str, captcha: str) -> bool:
     """手机号验证码登录"""
@@ -84,18 +286,19 @@ def login_by_captcha(phone: str, captcha: str) -> bool:
         "/login/cellphone",
         data={"phone": phone, "captcha": captcha, "timestamp": int(time.time()*1000)}
     )
-    if result["success"] and result["data"]["code"] == 200:
-        GLOBAL_COOKIE = result["data"].get("cookie", "")
-        user_info = result["data"].get("profile", {})
+    payload = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if result.get("success") and payload.get("code") == 200:
+        GLOBAL_COOKIE = payload.get("cookie", "")
+        user_info = payload.get("profile", {})
         print(f"🎉 登录成功！")
         print(f"👤 用户名：{user_info.get('nickname', '未知')}")
         print(f"🆔 用户ID：{user_info.get('userId', '未知')}")
         print("="*60)
         save_cookie_to_file()  # 登录成功后自动保存Cookie
         return True
-    else:
-        print(f"❌ 登录失败：{result['data'].get('msg', result['error'])}")
-        return False
+
+    print(f"❌ 登录失败：{_result_message(result)}")
+    return False
 
 # ---------------------- 验证登录态（业务接口） ----------------------
 def test_login_api():
@@ -104,9 +307,10 @@ def test_login_api():
         return
     # 调用用户歌单接口验证
     result = _request_api("/user/playlist", data={"uid": "0"})
-    if result["success"]:
+    payload = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if result.get("success") and payload.get("code", 200) == 200:
         print("\n✅ 登录态验证成功！")
-        playlists = result["data"].get("playlist", [])
+        playlists = payload.get("playlist", [])
         if playlists:
             print(f"📜 你的歌单列表（前3个）：")
             for idx, pl in enumerate(playlists[:3]):
@@ -114,23 +318,434 @@ def test_login_api():
         else:
             print(f"📜 暂无创建的歌单")
     else:
-        print(f"\n❌ 登录态验证失败：{result['error']}")
-def denglu(phone:str):
+        print(f"\n❌ 登录态验证失败：{_result_message(result)}")
+def denglu(phone: str) -> bool:
     if load_cookie_from_file():
         # 加载成功，直接验证登录态
         test_login_api()
-    else:
-        if not send_sms_captcha(phone):
-            exit("❌ 发送验证码失败，程序退出")
-        # 2. 输入验证码
-        captcha = input("📱 请输入收到的验证码：").strip()
-        while not captcha.isdigit():
-            captcha = input("❌ 验证码必须是数字，请重新输入：").strip()
-        # 3. 执行登录
-        if not login_by_captcha(phone, captcha):
-            exit("❌ 登录失败，程序退出")
-        # 4. 验证登录态
-        test_login_api()
+        return True
+
+    if not send_sms_captcha(phone):
+        print("❌ 无法发送验证码，已跳过登录流程。")
+        return False
+
+    # 2. 输入验证码
+    captcha = input("📱 请输入收到的验证码：").strip()
+    while not captcha.isdigit():
+        captcha = input("❌ 验证码必须是数字，请重新输入：").strip()
+
+    # 3. 执行登录
+    if not login_by_captcha(phone, captcha):
+        print("❌ 登录失败，已跳过登录流程。")
+        return False
+
+    # 4. 验证登录态
+    test_login_api()
+    return True
+
+
+def create_knowledge_base_local(
+    name: str,
+    description: Optional[str] = None,
+    department: Optional[str] = None,
+    owner_name: Optional[str] = None,
+    owner_id: int = 1,
+    embedding_model_name: Optional[str] = None,
+    chroma_collection_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在本地数据库 + Chroma 创建知识库。"""
+    if not name or not str(name).strip():
+        return {"success": False, "error": "知识库名称不能为空"}
+
+    try:
+        from app.core.config import settings
+
+        default_model = settings.models.default_embedding_model
+    except Exception:
+        default_model = "bge-small-zh-v1.5"
+
+    embedding_model = embedding_model_name or default_model
+    collection_name = chroma_collection_name or _gen_collection_name(name)
+
+    conn = None
+    try:
+        conn = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id, username FROM users WHERE id = %s", (owner_id,))
+            user_row = cursor.fetchone()
+            if not user_row:
+                return {"success": False, "error": f"owner_id={owner_id} 不存在"}
+
+            _get_chroma_client().get_or_create_collection(
+                name=collection_name,
+                metadata={"embedding_model": embedding_model, "knowledge_base_name": name},
+            )
+
+            sql = """
+                INSERT INTO knowledge_bases (name, description, owner_id, embedding_model_name, chroma_collection_name)
+                VALUES (%s, %s, %s, %s, %s)
+            """
+            cursor.execute(sql, (name, description, owner_id, embedding_model, collection_name))
+            kb_id = int(cursor.lastrowid)
+
+            cursor.execute("SELECT * FROM knowledge_bases WHERE id = %s", (kb_id,))
+            kb_row = cursor.fetchone()
+
+        conn.commit()
+
+        _save_kb_meta(
+            kb_id,
+            {
+                "department": department,
+                "owner_name": owner_name or user_row.get("username") or "",
+                "status": "active",
+                "deleted_at": None,
+            },
+        )
+
+        return {
+            "success": True,
+            "knowledge_base": _build_kb_item({**(kb_row or {}), "owner_username": user_row.get("username")}, doc_count=0),
+        }
+    except Exception as e:
+        return {"success": False, "error": f"创建知识库失败: {str(e)}"}
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_knowledge_bases_local(
+    name: Optional[str] = None,
+    department: Optional[str] = None,
+    status: Optional[str] = None,
+    created_after: Optional[str] = None,
+    created_before: Optional[str] = None,
+    include_deleted: bool = False,
+) -> Dict[str, Any]:
+    """查询本地知识库列表，附带文档数量和向量数量。"""
+    conn = None
+    try:
+        conn = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        conditions: List[str] = []
+        args: List[Any] = []
+
+        if name:
+            conditions.append("kb.name LIKE %s")
+            args.append(f"%{name}%")
+        if created_after:
+            conditions.append("kb.created_at >= %s")
+            args.append(created_after)
+        if created_before:
+            conditions.append("kb.created_at <= %s")
+            args.append(created_before)
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        sql = f"""
+            SELECT
+                kb.*, u.username AS owner_username,
+                COUNT(d.id) AS document_count
+            FROM knowledge_bases kb
+            LEFT JOIN users u ON u.id = kb.owner_id
+            LEFT JOIN documents d ON d.knowledge_base_id = kb.id
+            {where_sql}
+            GROUP BY kb.id
+            ORDER BY kb.created_at DESC
+        """
+
+        with conn.cursor() as cursor:
+            cursor.execute(sql, args)
+            rows = cursor.fetchall() or []
+
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            item = _build_kb_item(row, doc_count=int(row.get("document_count") or 0))
+            if not include_deleted and item["status"] == "deleted":
+                continue
+            if department and item.get("department") != department:
+                continue
+            if status and item.get("status") != status:
+                continue
+            items.append(item)
+
+        return {"success": True, "total": len(items), "items": items}
+    except Exception as e:
+        return {"success": False, "error": f"查询知识库失败: {str(e)}"}
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_knowledge_base_local(
+    kb_id: int,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    department: Optional[str] = None,
+    owner_name: Optional[str] = None,
+    embedding_model_name: Optional[str] = None,
+    status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """更新本地知识库元信息。"""
+    if kb_id <= 0:
+        return {"success": False, "error": "kb_id 必须为正整数"}
+
+    conn = None
+    try:
+        conn = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT kb.*, u.username AS owner_username FROM knowledge_bases kb LEFT JOIN users u ON u.id=kb.owner_id WHERE kb.id=%s",
+                (kb_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return {"success": False, "error": f"知识库 {kb_id} 不存在"}
+
+            updates: List[str] = []
+            args: List[Any] = []
+            if name is not None:
+                updates.append("name=%s")
+                args.append(name)
+            if description is not None:
+                updates.append("description=%s")
+                args.append(description)
+            if embedding_model_name is not None:
+                updates.append("embedding_model_name=%s")
+                args.append(embedding_model_name)
+
+            if updates:
+                sql = f"UPDATE knowledge_bases SET {', '.join(updates)} WHERE id=%s"
+                args.append(kb_id)
+                cursor.execute(sql, args)
+
+            cursor.execute(
+                "SELECT kb.*, u.username AS owner_username FROM knowledge_bases kb LEFT JOIN users u ON u.id=kb.owner_id WHERE kb.id=%s",
+                (kb_id,),
+            )
+            new_row = cursor.fetchone() or row
+            doc_count = _count_documents(conn, kb_id)
+
+        conn.commit()
+
+        meta = _load_kb_meta(kb_id, owner_name=row.get("owner_username") or "")
+        if department is not None:
+            meta["department"] = department
+        if owner_name is not None:
+            meta["owner_name"] = owner_name
+        if status is not None:
+            if status not in {"active", "archived", "deleted"}:
+                return {"success": False, "error": "status 仅支持 active/archived/deleted"}
+            meta["status"] = status
+            if status == "deleted":
+                meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+            elif meta.get("deleted_at"):
+                meta["deleted_at"] = None
+        _save_kb_meta(kb_id, meta)
+
+        if embedding_model_name is not None:
+            try:
+                collection = _get_chroma_client().get_collection(name=new_row.get("chroma_collection_name"))
+                collection.modify(
+                    metadata={
+                        "embedding_model": embedding_model_name,
+                        "knowledge_base_name": new_row.get("name"),
+                    }
+                )
+            except Exception:
+                pass
+
+        return {
+            "success": True,
+            "knowledge_base": _build_kb_item(new_row, doc_count=doc_count),
+        }
+    except Exception as e:
+        return {"success": False, "error": f"更新知识库失败: {str(e)}"}
+    finally:
+        if conn:
+            conn.close()
+
+
+def delete_knowledge_base_local(kb_id: int, mode: str = "logical") -> Dict[str, Any]:
+    """删除本地知识库。mode=logical|physical。"""
+    if kb_id <= 0:
+        return {"success": False, "error": "kb_id 必须为正整数"}
+    if mode not in {"logical", "physical"}:
+        return {"success": False, "error": "mode 仅支持 logical 或 physical"}
+
+    conn = None
+    try:
+        conn = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT * FROM knowledge_bases WHERE id=%s", (kb_id,))
+            row = cursor.fetchone()
+            if not row:
+                return {"success": False, "error": f"知识库 {kb_id} 不存在"}
+
+            if mode == "logical":
+                meta = _load_kb_meta(kb_id)
+                meta["status"] = "deleted"
+                meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+                _save_kb_meta(kb_id, meta)
+                return {
+                    "success": True,
+                    "knowledge_base_id": kb_id,
+                    "mode": "logical",
+                    "message": "知识库已逻辑删除",
+                }
+
+            cursor.execute("SELECT COUNT(*) AS c FROM documents WHERE knowledge_base_id=%s", (kb_id,))
+            doc_count = int((cursor.fetchone() or {}).get("c", 0))
+            cursor.execute("SELECT COUNT(*) AS c FROM chat_logs WHERE knowledge_base_id=%s", (kb_id,))
+            log_count = int((cursor.fetchone() or {}).get("c", 0))
+
+            if doc_count > 0 or log_count > 0:
+                return {
+                    "success": False,
+                    "error": f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={log_count}）",
+                }
+
+            try:
+                _get_chroma_client().delete_collection(name=row.get("chroma_collection_name"))
+            except Exception:
+                pass
+
+            cursor.execute("DELETE FROM knowledge_bases WHERE id=%s", (kb_id,))
+
+        conn.commit()
+
+        meta_file = _kb_meta_path(kb_id)
+        if os.path.exists(meta_file):
+            try:
+                os.remove(meta_file)
+            except Exception:
+                pass
+
+        return {
+            "success": True,
+            "knowledge_base_id": kb_id,
+            "mode": "physical",
+            "message": "知识库已物理删除",
+        }
+    except Exception as e:
+        return {"success": False, "error": f"删除知识库失败: {str(e)}"}
+    finally:
+        if conn:
+            conn.close()
+
+
+def clone_knowledge_base_local(
+    source_kb_id: int,
+    new_name: str,
+    description: Optional[str] = None,
+    department: Optional[str] = None,
+    owner_name: Optional[str] = None,
+    owner_id: int = 1,
+    embedding_model_name: Optional[str] = None,
+    include_documents: bool = True,
+    include_vectors: bool = True,
+) -> Dict[str, Any]:
+    """克隆本地知识库（配置/文档/向量）。"""
+    if source_kb_id <= 0:
+        return {"success": False, "error": "source_kb_id 必须为正整数"}
+    if not new_name or not new_name.strip():
+        return {"success": False, "error": "新知识库名称不能为空"}
+
+    conn = None
+    try:
+        conn = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT kb.*, u.username AS owner_username FROM knowledge_bases kb LEFT JOIN users u ON u.id=kb.owner_id WHERE kb.id=%s", (source_kb_id,))
+            source = cursor.fetchone()
+            if not source:
+                return {"success": False, "error": f"源知识库 {source_kb_id} 不存在"}
+
+            cursor.execute("SELECT id, username FROM users WHERE id=%s", (owner_id,))
+            target_owner = cursor.fetchone()
+            if not target_owner:
+                return {"success": False, "error": f"owner_id={owner_id} 不存在"}
+
+            model = embedding_model_name or source.get("embedding_model_name")
+            target_collection = _gen_collection_name(new_name)
+
+            _get_chroma_client().get_or_create_collection(
+                name=target_collection,
+                metadata={
+                    "embedding_model": model,
+                    "knowledge_base_name": new_name,
+                    "cloned_from": source.get("chroma_collection_name"),
+                },
+            )
+
+            target_desc = description if description is not None else source.get("description")
+            cursor.execute(
+                """
+                INSERT INTO knowledge_bases (name, description, owner_id, embedding_model_name, chroma_collection_name)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (new_name, target_desc, owner_id, model, target_collection),
+            )
+            target_kb_id = int(cursor.lastrowid)
+
+            if include_documents:
+                cursor.execute("SELECT * FROM documents WHERE knowledge_base_id=%s", (source_kb_id,))
+                docs = cursor.fetchall() or []
+                for idx, doc in enumerate(docs):
+                    unique_hash = hashlib.sha256(
+                        f"{doc.get('content_hash')}:{source_kb_id}:{target_kb_id}:{idx}:{time.time_ns()}".encode("utf-8")
+                    ).hexdigest()
+                    cursor.execute(
+                        """
+                        INSERT INTO documents (knowledge_base_id, title, file_path, content_hash, status)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (
+                            target_kb_id,
+                            doc.get("title"),
+                            doc.get("file_path"),
+                            unique_hash,
+                            doc.get("status") or "uploaded",
+                        ),
+                    )
+
+            cursor.execute("SELECT kb.*, u.username AS owner_username FROM knowledge_bases kb LEFT JOIN users u ON u.id=kb.owner_id WHERE kb.id=%s", (target_kb_id,))
+            target_row = cursor.fetchone()
+
+        conn.commit()
+
+        src_meta = _load_kb_meta(source_kb_id, owner_name=source.get("owner_username") or "")
+        _save_kb_meta(
+            target_kb_id,
+            {
+                "department": department if department is not None else src_meta.get("department"),
+                "owner_name": owner_name if owner_name is not None else (target_owner.get("username") or src_meta.get("owner_name")),
+                "status": "active",
+                "deleted_at": None,
+            },
+        )
+
+        if include_vectors:
+            try:
+                _clone_collection_vectors(source.get("chroma_collection_name"), target_collection)
+            except Exception:
+                pass
+
+        conn2 = None
+        try:
+            conn2 = pymysql.connect(**DB_CONFIG, cursorclass=pymysql.cursors.DictCursor)
+            doc_count = _count_documents(conn2, target_kb_id)
+        finally:
+            if conn2:
+                conn2.close()
+
+        return {
+            "success": True,
+            "knowledge_base": _build_kb_item(target_row or {}, doc_count=doc_count),
+            "cloned_from": source_kb_id,
+        }
+    except Exception as e:
+        return {"success": False, "error": f"克隆知识库失败: {str(e)}"}
+    finally:
+        if conn:
+            conn.close()
 
 def download_song(song_i: str, level: str = "exhigh") -> Dict:
     """
