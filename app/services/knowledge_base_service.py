@@ -1,23 +1,155 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.chroma import get_chroma_client
-from app.core.config import settings
+from app.core.config import BASE_DIR, settings
+from app.models.chat_log import ChatLog
+from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
-from app.models.user import UserRole
-from app.schemas.knowledge_base import KnowledgeBaseCreate
+from app.models.user import User, UserRole
+from app.schemas.knowledge_base import (
+    KnowledgeBaseCloneRequest,
+    KnowledgeBaseCreate,
+    KnowledgeBaseDeleteResponse,
+    KnowledgeBaseListQuery,
+    KnowledgeBaseRead,
+    KnowledgeBaseUpdate,
+)
+
+_KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
 
-def create_knowledge_base(db: Session, payload: KnowledgeBaseCreate, owner_id: int) -> KnowledgeBase:
+def _slugify_name(name: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", name.strip())
+    normalized = re.sub(r"_+", "_", normalized).strip("_")
+    return normalized.lower() or "kb"
+
+
+def _build_collection_name(name: str) -> str:
+    return f"kb_{_slugify_name(name)[:32]}_{uuid4().hex[:8]}"
+
+
+def _kb_meta_path(kb_id: int) -> Path:
+    _KB_META_DIR.mkdir(parents=True, exist_ok=True)
+    return _KB_META_DIR / f"{kb_id}.json"
+
+
+def _default_kb_meta(*, owner_name: str = "") -> dict:
+    return {
+        "department": None,
+        "owner_name": owner_name,
+        "status": "active",
+        "deleted_at": None,
+    }
+
+
+def _load_kb_meta(kb_id: int, *, owner_name: str = "") -> dict:
+    path = _kb_meta_path(kb_id)
+    if not path.exists():
+        return _default_kb_meta(owner_name=owner_name)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return _default_kb_meta(owner_name=owner_name)
+    except Exception:
+        return _default_kb_meta(owner_name=owner_name)
+
+    default = _default_kb_meta(owner_name=owner_name)
+    default.update(payload)
+    return default
+
+
+def _save_kb_meta(kb_id: int, payload: dict) -> None:
+    path = _kb_meta_path(kb_id)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _vector_count(collection_name: str) -> int | None:
+    try:
+        collection = get_chroma_client().get_collection(name=collection_name)
+        return int(collection.count())
+    except Exception:
+        return None
+
+
+def _document_count_map(db: Session, kb_ids: list[int]) -> dict[int, int]:
+    if not kb_ids:
+        return {}
+    rows = db.execute(
+        select(Document.knowledge_base_id, func.count(Document.id))
+        .where(Document.knowledge_base_id.in_(kb_ids))
+        .group_by(Document.knowledge_base_id)
+    ).all()
+    return {int(kb_id): int(count) for kb_id, count in rows}
+
+
+def _as_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except Exception:
+        return None
+
+
+def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, include_vector_count: bool = True) -> KnowledgeBaseRead:
+    owner_name = str(meta.get("owner_name") or getattr(kb.owner, "username", ""))
+    status = str(meta.get("status") or "active")
+    if status not in {"active", "archived", "deleted"}:
+        status = "active"
+
+    return KnowledgeBaseRead(
+        id=kb.id,
+        name=kb.name,
+        description=kb.description,
+        owner_id=kb.owner_id,
+        owner_name=owner_name,
+        department=meta.get("department"),
+        status=status,  # type: ignore[arg-type]
+        embedding_model_name=kb.embedding_model_name,
+        chroma_collection_name=kb.chroma_collection_name,
+        document_count=document_count,
+        vector_count=_vector_count(kb.chroma_collection_name) if include_vector_count else None,
+        created_at=kb.created_at,
+        updated_at=kb.updated_at,
+        deleted_at=_as_datetime(meta.get("deleted_at")),
+    )
+
+
+def _query_accessible_kb(db: Session, *, kb_id: int, current_user: User) -> KnowledgeBase | None:
+    statement = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
+    if current_user.role != UserRole.admin:
+        statement = statement.where(KnowledgeBase.owner_id == current_user.id)
+    return db.scalar(statement)
+
+
+def create_knowledge_base(
+    db: Session,
+    payload: KnowledgeBaseCreate,
+    *,
+    owner_id: int,
+    owner_name: str,
+) -> KnowledgeBaseRead:
     embedding_model_name = payload.embedding_model_name or settings.models.default_embedding_model
-    chroma_collection_name = payload.chroma_collection_name or f"kb_{uuid4().hex[:12]}"
+    chroma_collection_name = payload.chroma_collection_name or _build_collection_name(payload.name)
 
     chroma_client = get_chroma_client()
     chroma_client.get_or_create_collection(
         name=chroma_collection_name,
-        metadata={"embedding_model": embedding_model_name},
+        metadata={
+            "embedding_model": embedding_model_name,
+            "knowledge_base_name": payload.name,
+        },
     )
 
     knowledge_base = KnowledgeBase(
@@ -30,11 +162,308 @@ def create_knowledge_base(db: Session, payload: KnowledgeBaseCreate, owner_id: i
     db.add(knowledge_base)
     db.commit()
     db.refresh(knowledge_base)
-    return knowledge_base
+
+    _save_kb_meta(
+        knowledge_base.id,
+        {
+            "department": payload.department,
+            "owner_name": payload.owner_name or owner_name,
+            "status": "active",
+            "deleted_at": None,
+        },
+    )
+
+    return _to_read_model(
+        knowledge_base,
+        document_count=0,
+        meta=_load_kb_meta(knowledge_base.id, owner_name=owner_name),
+    )
 
 
-def list_knowledge_bases(db: Session, current_user_id: int, current_role: UserRole) -> list[KnowledgeBase]:
+def list_knowledge_bases(
+    db: Session,
+    *,
+    current_user_id: int,
+    current_role: UserRole,
+    query: KnowledgeBaseListQuery,
+) -> list[KnowledgeBaseRead]:
     statement = select(KnowledgeBase)
     if current_role != UserRole.admin:
         statement = statement.where(KnowledgeBase.owner_id == current_user_id)
-    return list(db.scalars(statement).all())
+
+    if query.name:
+        statement = statement.where(KnowledgeBase.name.ilike(f"%{query.name}%"))
+    if query.created_after:
+        statement = statement.where(KnowledgeBase.created_at >= query.created_after)
+    if query.created_before:
+        statement = statement.where(KnowledgeBase.created_at <= query.created_before)
+
+    rows = list(db.scalars(statement).all())
+    count_map = _document_count_map(db, [row.id for row in rows])
+
+    result: list[KnowledgeBaseRead] = []
+    for row in rows:
+        owner_name_fallback = getattr(row.owner, "username", "") if row.owner is not None else ""
+        meta = _load_kb_meta(row.id, owner_name=owner_name_fallback)
+        status = str(meta.get("status") or "active")
+
+        if not query.include_deleted and status == "deleted":
+            continue
+        if query.department and (meta.get("department") or "") != query.department:
+            continue
+        if query.status and status != query.status:
+            continue
+
+        result.append(
+            _to_read_model(
+                row,
+                document_count=count_map.get(row.id, 0),
+                meta=meta,
+            )
+        )
+    return result
+
+
+def update_knowledge_base(
+    db: Session,
+    *,
+    kb_id: int,
+    payload: KnowledgeBaseUpdate,
+    current_user: User,
+) -> KnowledgeBaseRead:
+    kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
+    if kb is None:
+        raise ValueError("知识库不存在或无权限访问")
+
+    patch = payload.model_dump(exclude_unset=True)
+    if "name" in patch:
+        kb.name = patch["name"]
+    if "description" in patch:
+        kb.description = patch["description"]
+    if "embedding_model_name" in patch and patch["embedding_model_name"]:
+        kb.embedding_model_name = patch["embedding_model_name"]
+        try:
+            collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
+            collection.modify(
+                metadata={
+                    "embedding_model": kb.embedding_model_name,
+                    "knowledge_base_name": kb.name,
+                }
+            )
+        except Exception:
+            # Best effort only: metadata sync failure should not break update.
+            pass
+
+    meta = _load_kb_meta(kb.id, owner_name=getattr(kb.owner, "username", ""))
+    if "department" in patch:
+        meta["department"] = patch["department"]
+    if "owner_name" in patch:
+        meta["owner_name"] = patch["owner_name"]
+    if "status" in patch:
+        meta["status"] = patch["status"]
+        if patch["status"] == "deleted":
+            meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+        elif meta.get("deleted_at"):
+            meta["deleted_at"] = None
+
+    _save_kb_meta(kb.id, meta)
+    db.add(kb)
+    db.commit()
+    db.refresh(kb)
+
+    count_map = _document_count_map(db, [kb.id])
+    return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
+
+
+def delete_knowledge_base(
+    db: Session,
+    *,
+    kb_id: int,
+    mode: Literal["logical", "physical"],
+    current_user: User,
+) -> KnowledgeBaseDeleteResponse:
+    kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
+    if kb is None:
+        raise ValueError("知识库不存在或无权限访问")
+
+    if mode == "logical":
+        meta = _load_kb_meta(kb.id, owner_name=getattr(kb.owner, "username", ""))
+        meta["status"] = "deleted"
+        meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
+        _save_kb_meta(kb.id, meta)
+        return KnowledgeBaseDeleteResponse(
+            knowledge_base_id=kb.id,
+            mode="logical",
+            success=True,
+            message="知识库已逻辑删除",
+        )
+
+    doc_count = int(db.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == kb.id)) or 0)
+    chat_log_count = int(db.scalar(select(func.count(ChatLog.id)).where(ChatLog.knowledge_base_id == kb.id)) or 0)
+    if doc_count > 0 or chat_log_count > 0:
+        raise ValueError(
+            f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={chat_log_count}）。"
+        )
+
+    try:
+        get_chroma_client().delete_collection(name=kb.chroma_collection_name)
+    except Exception:
+        # Collection may already be removed; continue DB cleanup.
+        pass
+
+    meta_path = _kb_meta_path(kb.id)
+    if meta_path.exists():
+        try:
+            meta_path.unlink()
+        except Exception:
+            pass
+
+    db.delete(kb)
+    db.commit()
+
+    return KnowledgeBaseDeleteResponse(
+        knowledge_base_id=kb_id,
+        mode="physical",
+        success=True,
+        message="知识库已物理删除",
+    )
+
+
+def _clone_collection_vectors(source_collection_name: str, target_collection_name: str) -> None:
+    client = get_chroma_client()
+    source = client.get_collection(name=source_collection_name)
+    target = client.get_collection(name=target_collection_name)
+
+    offset = 0
+    batch_size = 200
+    while True:
+        chunk = source.get(
+            limit=batch_size,
+            offset=offset,
+            include=["documents", "metadatas", "embeddings"],
+        )
+        ids = chunk.get("ids") or []
+        if not ids:
+            break
+
+        kwargs: dict = {"ids": ids}
+        if chunk.get("documents") is not None:
+            kwargs["documents"] = chunk["documents"]
+        if chunk.get("metadatas") is not None:
+            kwargs["metadatas"] = chunk["metadatas"]
+        if chunk.get("embeddings") is not None:
+            kwargs["embeddings"] = chunk["embeddings"]
+
+        target.add(**kwargs)
+        offset += len(ids)
+
+
+def clone_knowledge_base(
+    db: Session,
+    *,
+    source_kb_id: int,
+    payload: KnowledgeBaseCloneRequest,
+    current_user: User,
+) -> KnowledgeBaseRead:
+    source = _query_accessible_kb(db, kb_id=source_kb_id, current_user=current_user)
+    if source is None:
+        raise ValueError("源知识库不存在或无权限访问")
+
+    embedding_model_name = payload.embedding_model_name or source.embedding_model_name
+    chroma_collection_name = _build_collection_name(payload.name)
+
+    client = get_chroma_client()
+    client.get_or_create_collection(
+        name=chroma_collection_name,
+        metadata={
+            "embedding_model": embedding_model_name,
+            "knowledge_base_name": payload.name,
+            "cloned_from": source.chroma_collection_name,
+        },
+    )
+
+    description = payload.description if payload.description is not None else source.description
+    clone_kb = KnowledgeBase(
+        name=payload.name,
+        description=description,
+        owner_id=current_user.id,
+        embedding_model_name=embedding_model_name,
+        chroma_collection_name=chroma_collection_name,
+    )
+    db.add(clone_kb)
+    db.commit()
+    db.refresh(clone_kb)
+
+    source_meta = _load_kb_meta(source.id, owner_name=getattr(source.owner, "username", ""))
+    _save_kb_meta(
+        clone_kb.id,
+        {
+            "department": payload.department if payload.department is not None else source_meta.get("department"),
+            "owner_name": payload.owner_name
+            if payload.owner_name is not None
+            else (source_meta.get("owner_name") or current_user.username),
+            "status": "active",
+            "deleted_at": None,
+        },
+    )
+
+    if payload.include_documents:
+        source_docs = list(db.scalars(select(Document).where(Document.knowledge_base_id == source.id)).all())
+        for index, doc in enumerate(source_docs):
+            unique_hash = hashlib.sha256(
+                f"{doc.content_hash}:{source.id}:{clone_kb.id}:{index}".encode("utf-8")
+            ).hexdigest()
+            db.add(
+                Document(
+                    knowledge_base_id=clone_kb.id,
+                    title=doc.title,
+                    file_path=doc.file_path,
+                    content_hash=unique_hash,
+                    status=doc.status,
+                )
+            )
+        db.commit()
+
+    if payload.include_vectors:
+        try:
+            _clone_collection_vectors(source.chroma_collection_name, clone_kb.chroma_collection_name)
+        except Exception:
+            # Keep cloned KB metadata/documents even if vector copy fails.
+            pass
+
+    count_map = _document_count_map(db, [clone_kb.id])
+    return _to_read_model(
+        clone_kb,
+        document_count=count_map.get(clone_kb.id, 0),
+        meta=_load_kb_meta(clone_kb.id, owner_name=current_user.username),
+    )
+
+
+def get_document_for_user(db: Session, current_user: User, document_id: int) -> Document | None:
+    statement = (
+        select(Document)
+        .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
+        .where(Document.id == document_id)
+    )
+    if current_user.role != UserRole.admin:
+        statement = statement.where(KnowledgeBase.owner_id == current_user.id)
+    return db.scalar(statement)
+
+
+def build_document_preview_text(document: Document, max_chars: int = 4000) -> str | None:
+    path = Path(document.file_path)
+    if not path.exists() or not path.is_file():
+        return None
+
+    if path.suffix.lower() not in {".txt", ".md", ".csv", ".json", ".log", ".py", ".yaml", ".yml"}:
+        return "当前文件类型暂不支持文本预览，请下载后查看原文档。"
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return "文档读取失败，暂时无法预览。"
+
+    text = text.strip()
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n...（预览已截断）"

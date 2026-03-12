@@ -18,9 +18,9 @@ class ChatLog(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    knowledge_base_id: Mapped[int] = mapped_column(
-        ForeignKey("knowledge_bases.id", ondelete="CASCADE"),
-        nullable=False,
+    knowledge_base_id: Mapped[int | None] = mapped_column(
+        ForeignKey("knowledge_bases.id", ondelete="SET NULL"),
+        nullable=True,
     )
     question: Mapped[str] = mapped_column(Text(), nullable=False)
     answer: Mapped[str] = mapped_column(Text(), nullable=False)

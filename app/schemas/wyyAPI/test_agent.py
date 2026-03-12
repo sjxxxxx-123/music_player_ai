@@ -1,24 +1,71 @@
 import os
-
+from dotenv import load_dotenv
 from langchain.agents import create_agent
-from langchain_core.tools import Tool, StructuredTool
+from langchain_core.tools import Tool
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
-from APItools import (
-    search_song,
-    search_suggest,
-    get_song_lyric,
-    get_album_detail,
-    get_style_detail,
-    get_similar_songs,
-    get_singer_complete_info,
-    get_song_artists, denglu,get_song_comments_by_id,get_song_comments_by_name
+try:
+    from .APItools import (
+        search_song,
+        search_suggest,
+        get_song_lyric,
+        get_album_detail,
+        get_style_detail,
+        get_similar_songs,
+        get_singer_complete_info,
+        get_song_artists,
+        create_knowledge_base_local,
+        list_knowledge_bases_local,
+        update_knowledge_base_local,
+        delete_knowledge_base_local,
+        clone_knowledge_base_local,
+        denglu,get_song_comments_by_id,get_song_comments_by_name
+    )
+except ImportError:
+    from APItools import (
+        search_song,
+        search_suggest,
+        get_song_lyric,
+        get_album_detail,
+        get_style_detail,
+        get_similar_songs,
+        get_singer_complete_info,
+        get_song_artists,
+        create_knowledge_base_local,
+        list_knowledge_bases_local,
+        update_knowledge_base_local,
+        delete_knowledge_base_local,
+        clone_knowledge_base_local,
+        denglu,get_song_comments_by_id,get_song_comments_by_name
+    )
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, "..", "..", ".."))
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+
+API_KEY = (
+    os.getenv("OPENAI_API_KEY")
+    or os.getenv("QWEN_API_KEY")
+    or os.getenv("API_KEY")
 )
-API_KEY = os.environ.get("API_KEY")
+BASE_URL = (
+    os.getenv("OPENAI_BASE_URL")
+    or os.getenv("QWEN_BASE_URL")
+    or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+)
+MODEL_NAME = (
+    os.getenv("OPENAI_MODEL")
+    or os.getenv("QWEN_MODEL")
+    or "qwen3.5-plus"
+)
+
+if not API_KEY:
+    raise RuntimeError("缺少 API Key，请在 .env 中配置 OPENAI_API_KEY 或 QWEN_API_KEY")
+
 chatLLM = ChatOpenAI(
     api_key=API_KEY,
-    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model="qwen3-max",
+    base_url=BASE_URL,
+    model=MODEL_NAME,
     temperature=0
 )
 def create_agents(chatLLM):
@@ -72,6 +119,32 @@ def create_agents(chatLLM):
             func=get_song_artists,
             description="根据歌曲 ID 查询对应的歌手 ID 和名称，参数 song_ids 为歌曲 ID（支持多个，用逗号分隔）"
         ),
+        # 本地知识库管理工具
+        Tool(
+            name="create_knowledge_base_local",
+            func=create_knowledge_base_local,
+            description="在本地数据库与 Chroma 创建知识库。参数示例：name、description、department、owner_name、owner_id、embedding_model_name"
+        ),
+        Tool(
+            name="list_knowledge_bases_local",
+            func=list_knowledge_bases_local,
+            description="查询本地知识库列表。支持 name/department/status/created_after/created_before/include_deleted 筛选"
+        ),
+        Tool(
+            name="update_knowledge_base_local",
+            func=update_knowledge_base_local,
+            description="更新本地知识库信息。参数示例：kb_id、name、description、department、owner_name、embedding_model_name、status"
+        ),
+        Tool(
+            name="delete_knowledge_base_local",
+            func=delete_knowledge_base_local,
+            description="删除本地知识库。参数：kb_id，mode=logical|physical"
+        ),
+        Tool(
+            name="clone_knowledge_base_local",
+            func=clone_knowledge_base_local,
+            description="克隆本地知识库。参数示例：source_kb_id、new_name、description、department、owner_name、owner_id、embedding_model_name、include_documents、include_vectors"
+        ),
         Tool(
             name="get_song_comments_by_id",
             func=get_song_comments_by_id,
@@ -86,11 +159,12 @@ def create_agents(chatLLM):
     ]
     agent = create_agent(chatLLM, tools)
     return agent
-
 if __name__ == '__main__':
-    PHONE_NUMBER = "18291009742"
+    PHONE_NUMBER = "18291009742"  # 替换为你的手机号
 
-    denglu(PHONE_NUMBER)
+    logged_in = denglu(PHONE_NUMBER)
+    if not logged_in:
+        print("⚠️ 未完成网易云登录，后续需要登录态的工具可能不可用。")
+
     agent = create_agents(chatLLM)
-    res = agent.invoke({"messages": [HumanMessage("获取歌曲ID为186016的评论")]})
-    print(res)
+    res = agent.invoke({"messages": [HumanMessage("搜索歌曲稻香")]})

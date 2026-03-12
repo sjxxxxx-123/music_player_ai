@@ -1,17 +1,32 @@
 from __future__ import annotations
 
+import json
+import re
+from uuid import uuid4
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, StateGraph
 from sqlalchemy.orm import Session
 
-from app.schemas.chat import ChatMessage, SourceItem
+from app.core.config import settings
+from app.models.knowledge_base import KnowledgeBase
+from app.schemas.chat import ChatMessage, CitationItem, RetrievalFilter, SourceItem
+from app.services.chat.intent_recognizer import intent_recognizer
 from app.services.chat.llm_gateway import llm_gateway
 from app.services.chat.pandas_sandbox import SandboxError, run_pandas_code
 from app.services.chat.query_optimizer import rewrite_query
 from app.services.chat.retriever import retrieve_knowledge_sources
+from app.services.chat.runtime_controls import OperationTimeoutError, run_with_timeout
+from app.services.chat.tool_registry import ToolExecutionError, parse_tool_arguments, tool_registry
 
-Intent = Literal["knowledge_query", "pandas_analyzer", "general_chat"]
+Intent = Literal[
+    "knowledge_query",
+    "tool_use",
+    "pandas_analyzer",
+    "general_chat",
+    "knowledge_base_management",
+    "system_help",
+]
 
 
 class AgentState(TypedDict):
@@ -20,45 +35,32 @@ class AgentState(TypedDict):
     db: Session
 
     user_question: str
+    original_question: str
+    corrected_question: str
     history: list[ChatMessage]
 
-    knowledge_base_id: int | None
+    knowledge_bases: list[KnowledgeBase]
     dataset_ref: str | None
     top_k: int
     score_threshold: float
+    retrieval_timeout_seconds: int
+    answer_generation_timeout_seconds: int
+    retrieval_filter: RetrievalFilter | None
+    enable_question_rewrite: bool
+    enable_llm_enhancement: bool
+    enable_followup_guidance: bool
+    request_tools: list[dict] | None
+    tool_choice: str | dict | None
 
     intent: Intent
+    recognized_intent: str
     rewritten_query: str
+    tool_calls: list[dict]
+    citations: list[CitationItem]
     sources: list[SourceItem]
     answer_markdown: str
-
-
-def _classify_intent(question: str, has_kb: bool, has_dataset: bool, model: str) -> Intent:
-    classifier_prompt = [
-        {
-            "role": "system",
-            "content": (
-                "你是路由分类器。根据问题意图，只输出一个标签："
-                "knowledge_query 或 pandas_analyzer 或 general_chat。"
-                "可用信号："
-                f"has_kb={has_kb}, has_dataset={has_dataset}。"
-                "如果用户明确是数据统计/聚合/分组分析并且 has_dataset=true，优先 pandas_analyzer。"
-                "如果问题更依赖知识库事实并且 has_kb=true，优先 knowledge_query。"
-            ),
-        },
-        {"role": "user", "content": question},
-    ]
-    label = llm_gateway.generate(classifier_prompt, model=model, temperature=0).strip().lower()
-    if "knowledge_query" in label:
-        return "knowledge_query" if has_kb else "general_chat"
-    if "pandas_analyzer" in label:
-        return "pandas_analyzer" if has_dataset else "general_chat"
-
-    if has_dataset and any(keyword in question.lower() for keyword in ["统计", "均值", "分组", "group", "mean", "count"]):
-        return "pandas_analyzer"
-    if has_kb:
-        return "knowledge_query"
-    return "general_chat"
+    top_similarity_score: float | None
+    searched_knowledge_base_ids: list[int]
 
 
 def _strip_python_fence(code: str) -> str:
@@ -74,31 +76,399 @@ def _strip_python_fence(code: str) -> str:
 
 
 def _build_markdown_with_followups(answer: str, followups: list[str]) -> str:
+    if not followups:
+        return answer.strip()
     lines = [answer.strip(), "", "### 猜你想问"]
     for item in followups[:3]:
         lines.append(f"- {item}")
     return "\n".join(lines)
 
 
+def _normalize_markdown(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized
+
+
+def _extract_focus_sentence(content: str) -> str:
+    for chunk in re.split(r"[。！？!?\n]", content):
+        sentence = chunk.strip(" \t-:：")
+        if len(sentence) >= 8:
+            return sentence[:140]
+    return content.strip().replace("\n", " ")[:140]
+
+
+def _source_label(source: SourceItem) -> str:
+    metadata = source.metadata
+    for key in ["document_title", "title", "file_name", "source", "file_path"]:
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip().replace("\\", "/").split("/")[-1]
+    return source.id
+
+
+def _to_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+_NETEASE_KEYWORDS = ["网易云", "音乐", "歌曲", "歌单", "歌手", "专辑", "歌词", "搜歌", "听歌", "周杰伦"]
+
+
+def _is_netease_question(text: str) -> bool:
+    lowered = text.lower()
+    return any(item in lowered for item in _NETEASE_KEYWORDS)
+
+
+def _first_positive_int_from_text(text: str) -> int | None:
+    matched = re.search(r"(\d{2,})", text)
+    if not matched:
+        return None
+    value = _to_int(matched.group(1))
+    if value is None or value <= 0:
+        return None
+    return value
+
+
+def _source_preview_url(source: SourceItem) -> str | None:
+    value = source.metadata.get("preview_url")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    doc_id = _to_int(source.metadata.get("document_id") or source.metadata.get("doc_id"))
+    if doc_id is None:
+        return None
+    return f"/api/v1/knowledge-bases/documents/{doc_id}/preview"
+
+
+def _build_citations(sources: list[SourceItem]) -> tuple[list[CitationItem], list[str]]:
+    citations: list[CitationItem] = []
+    markdown_lines: list[str] = []
+    for idx, source in enumerate(sources, start=1):
+        label = _source_label(source)
+        preview_url = _source_preview_url(source)
+        doc_id = _to_int(source.metadata.get("document_id") or source.metadata.get("doc_id"))
+        kb_name = source.metadata.get("knowledge_base_name")
+        kb_text = str(kb_name) if kb_name is not None else "未知"
+
+        citations.append(
+            CitationItem(
+                source_index=idx,
+                source_id=source.id,
+                label=label,
+                document_id=doc_id,
+                preview_url=preview_url,
+                knowledge_base_name=str(kb_name) if kb_name is not None else None,
+            )
+        )
+
+        if preview_url:
+            markdown_lines.append(
+                f"- [S{idx}] 【来源：[{label}]({preview_url})】（知识库：`{kb_text}`，相似度：`{source.score}`）"
+            )
+        else:
+            markdown_lines.append(
+                f"- [S{idx}] 【来源：{label}】（知识库：`{kb_text}`，片段ID：`{source.id}`，相似度：`{source.score}`）"
+            )
+
+    return citations, markdown_lines
+
+
+def _build_rule_spliced_answer(question: str, sources: list[SourceItem]) -> str:
+    lines = ["系统根据检索片段进行拼接与润色，得到以下结论：", ""]
+    for idx, source in enumerate(sources[:4], start=1):
+        sentence = _extract_focus_sentence(source.content)
+        lines.append(f"- {sentence} [S{idx}]")
+    lines.append("")
+    lines.append(f"以上内容围绕问题“{question}”进行组织，可继续追问更细节的事实。")
+    return "\n".join(lines)
+
+
+def _build_followups(
+    question: str,
+    sources: list[SourceItem],
+    model: str,
+    temperature: float,
+    enable_llm: bool,
+    timeout_seconds: int | None,
+) -> list[str]:
+    if not sources:
+        return [
+            "这个问题可以换个关键词再检索一次吗？",
+            "是否需要限定文档类型或时间范围？",
+            "我可以帮你拆成更具体的子问题吗？",
+        ]
+
+    if enable_llm and llm_gateway.enabled:
+        labels = [f"S{idx}:{_source_label(item)}" for idx, item in enumerate(sources[:4], start=1)]
+        prompt = [
+            {
+                "role": "system",
+                "content": "你是追问生成助手。请给出3条简洁中文追问，每行一条，不要编号。",
+            },
+            {
+                "role": "user",
+                "content": f"用户问题：{question}\n参考来源：{'; '.join(labels)}",
+            },
+        ]
+        try:
+            generated = llm_gateway.generate(
+                prompt,
+                model=model,
+                temperature=min(temperature, 0.4),
+                timeout_seconds=timeout_seconds,
+            ).strip()
+        except OperationTimeoutError:
+            generated = ""
+        if generated and not generated.startswith("当前未配置外部 LLM"):
+            parsed: list[str] = []
+            for line in generated.splitlines():
+                text = re.sub(r"^[\-\d\.、\s]+", "", line).strip()
+                if text:
+                    parsed.append(text)
+                if len(parsed) >= 3:
+                    break
+            if parsed:
+                return parsed
+
+    labels = [_source_label(item) for item in sources[:3]]
+    fallback = [
+        f"{label}里还有哪些关键细节值得关注？" for label in labels
+    ]
+    while len(fallback) < 3:
+        fallback.append("这个结论在不同文档中的差异是什么？")
+    return fallback[:3]
+
+
+def _resolve_openai_tools(state: AgentState) -> list[dict]:
+    runtime_tools = state.get("request_tools")
+    if isinstance(runtime_tools, list) and runtime_tools:
+        return runtime_tools
+    return tool_registry.to_openai_tools()
+
+
+def _extract_tool_name(tool_choice: str | dict | None) -> str | None:
+    if isinstance(tool_choice, str):
+        value = tool_choice.strip()
+        if value and value not in {"auto", "none", "required"}:
+            return value
+        return None
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        if isinstance(function, dict):
+            name = function.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    return None
+
+
+def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, dict]:
+    explicit = _extract_tool_name(state.get("tool_choice"))
+    question = state["corrected_question"]
+    dataset_ref = state.get("dataset_ref")
+
+    if explicit:
+        args = {"question": question}
+        if dataset_ref:
+            args["dataset_ref"] = dataset_ref
+        return explicit, args
+
+    if isinstance(state.get("tool_choice"), str) and str(state.get("tool_choice")).strip().lower() == "none":
+        return None, {}
+
+    tool_names = {
+        (item.get("function", {}).get("name") if isinstance(item.get("function"), dict) else None)
+        for item in tools
+    }
+    normalized_names = [name for name in tool_names if isinstance(name, str) and name]
+    lowered = question.lower()
+
+    # Respect required selection by choosing the first declared tool.
+    choice_raw = state.get("tool_choice")
+    if isinstance(choice_raw, str) and choice_raw.strip().lower() == "required" and normalized_names:
+        picked = normalized_names[0]
+        args = {"question": question}
+        if dataset_ref:
+            args["dataset_ref"] = dataset_ref
+        return picked, args
+
+    # If user explicitly mentions a tool name, route to it directly.
+    for name in normalized_names:
+        if name.lower() in lowered:
+            args = {"question": question}
+            if dataset_ref:
+                args["dataset_ref"] = dataset_ref
+            return name, args
+
+    data_keywords = ["分析", "统计", "图表", "同比", "环比", "趋势", "pandas", "python", "执行"]
+    if dataset_ref and "pandas_analyzer" in tool_names and any(item in lowered for item in data_keywords):
+        return "pandas_analyzer", {"dataset_ref": dataset_ref, "question": question}
+
+    if any(item in lowered for item in _NETEASE_KEYWORDS):
+        maybe_id = _first_positive_int_from_text(question)
+
+        if "netease_get_song_lyric" in tool_names and any(item in lowered for item in ["歌词", "lyric"]):
+            if maybe_id is not None:
+                return "netease_get_song_lyric", {"song_id": maybe_id}
+
+        if "netease_get_album_detail" in tool_names and any(item in lowered for item in ["专辑", "album"]):
+            if maybe_id is not None:
+                return "netease_get_album_detail", {"album_id": maybe_id}
+
+        if "netease_get_artist_info" in tool_names and any(item in lowered for item in ["歌手", "艺人", "artist"]):
+            if maybe_id is not None:
+                return "netease_get_artist_info", {"singer_id": maybe_id}
+
+        if "netease_get_similar_songs" in tool_names and any(item in lowered for item in ["相似", "类似", "推荐"]):
+            if maybe_id is not None:
+                return "netease_get_similar_songs", {"song_id": maybe_id}
+
+        if "netease_search_suggest" in tool_names and any(item in lowered for item in ["联想", "建议", "suggest"]):
+            return "netease_search_suggest", {"keywords": question}
+
+        if "netease_search_song" in tool_names:
+            args = {"keyword": question}
+            if state.get("knowledge_bases"):
+                args["knowledge_base_id"] = state["knowledge_bases"][0].id
+            return "netease_search_song", args
+
+    return None, {}
+
+
+def _llm_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, dict]:
+    if not llm_gateway.enabled:
+        return None, {}
+
+    serialized_tools = []
+    for item in tools:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        serialized_tools.append(
+            {
+                "name": fn.get("name"),
+                "description": fn.get("description"),
+                "parameters": fn.get("parameters"),
+            }
+        )
+
+    if not serialized_tools:
+        return None, {}
+
+    prompt = [
+        {
+            "role": "system",
+            "content": (
+                "你是工具路由器。根据用户意图，选择一个最合适的工具。"
+                "只输出 JSON：{\"name\":\"工具名\",\"arguments\":{...}}。"
+                "如果无需工具，输出 {\"name\":null,\"arguments\":{}}。"
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "question": state["corrected_question"],
+                    "dataset_ref": state.get("dataset_ref"),
+                    "tool_choice": state.get("tool_choice"),
+                    "tools": serialized_tools,
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+    raw = llm_gateway.generate(prompt, model=settings.chat.tool_call_model, temperature=0).strip()
+    if not raw or raw.startswith("当前未配置外部 LLM"):
+        return None, {}
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, {}
+
+    if not isinstance(payload, dict):
+        return None, {}
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None, {}
+
+    arguments = payload.get("arguments", {})
+    if not isinstance(arguments, dict):
+        arguments = {}
+    return name.strip(), arguments
+
+
 def _intent_node(state: AgentState) -> AgentState:
-    state["intent"] = _classify_intent(
-        state["user_question"],
-        has_kb=state["knowledge_base_id"] is not None,
+    result = intent_recognizer.recognize(
+        question=state["corrected_question"],
+        has_kb=bool(state["knowledge_bases"]),
         has_dataset=state["dataset_ref"] is not None,
-        model=state["model"],
     )
+    resolved_intent = result.intent
+
+    # If client explicitly provides tools, bias to tool_use for deterministic
+    # OpenAI-style tool calling semantics.
+    openai_tools = _resolve_openai_tools(state)
+    if openai_tools:
+        q_lc = state["corrected_question"].lower()
+        choice = state.get("tool_choice")
+        tool_names = [
+            t.get("function", {}).get("name", "")
+            for t in openai_tools
+            if isinstance(t, dict)
+        ]
+        tool_names = [name.lower() for name in tool_names if isinstance(name, str) and name]
+        mentions_tool_name = any(name in q_lc for name in tool_names)
+
+        force_tool = False
+        if isinstance(choice, str) and choice.lower() == "required":
+            force_tool = True
+        elif isinstance(choice, dict):
+            force_tool = True
+        elif mentions_tool_name:
+            force_tool = True
+
+        if force_tool:
+            resolved_intent = "tool_use"
+
+        if _is_netease_question(state["corrected_question"]):
+            has_netease_tool = any(
+                isinstance(t, dict)
+                and isinstance(t.get("function"), dict)
+                and isinstance(t.get("function", {}).get("name"), str)
+                and str(t.get("function", {}).get("name", "")).startswith("netease_")
+                for t in openai_tools
+            )
+            if has_netease_tool:
+                resolved_intent = "tool_use"
+
+    state["intent"] = resolved_intent
+    state["recognized_intent"] = result.intent
     return state
 
 
 def _knowledge_node(state: AgentState) -> AgentState:
-    question = state["user_question"]
-    rewritten = rewrite_query(question=question, model=state["model"], temperature=state["temperature"])
+    question = state["corrected_question"]
+    state["tool_calls"] = []
+    retrieval_query = state["user_question"]
+    rewritten = rewrite_query(
+        question=retrieval_query,
+        model=state["model"],
+        temperature=state["temperature"],
+        enable_llm=state["enable_question_rewrite"],
+    )
     state["rewritten_query"] = rewritten
 
-    if state["knowledge_base_id"] is None:
+    if not state["knowledge_bases"]:
+        state["tool_calls"] = []
+        state["citations"] = []
         state["sources"] = []
+        state["top_similarity_score"] = None
+        state["searched_knowledge_base_ids"] = []
         state["answer_markdown"] = _build_markdown_with_followups(
-            "## 回答\n未提供 `knowledge_base_id`，无法进行知识库检索。",
+            "## 回答\n当前没有可检索的知识库，请先创建或选择有权限的知识库。",
             [
                 "如何选择正确的知识库？",
                 "如何上传文档到知识库？",
@@ -107,66 +477,347 @@ def _knowledge_node(state: AgentState) -> AgentState:
         )
         return state
 
-    sources = retrieve_knowledge_sources(
-        db=state["db"],
-        query=rewritten,
-        knowledge_base_id=state["knowledge_base_id"],
-        top_k=state["top_k"],
-        score_threshold=state["score_threshold"],
-    )
+    try:
+        sources = run_with_timeout(
+            lambda: retrieve_knowledge_sources(
+                db=state["db"],
+                query=rewritten,
+                knowledge_bases=state["knowledge_bases"],
+                top_k=state["top_k"],
+                score_threshold=state["score_threshold"],
+                retrieval_filter=state["retrieval_filter"],
+            ),
+            timeout_seconds=state["retrieval_timeout_seconds"],
+            message="知识检索超时，请稍后重试或缩小检索范围。",
+        )
+    except OperationTimeoutError:
+        state["tool_calls"] = []
+        state["citations"] = []
+        state["sources"] = []
+        state["top_similarity_score"] = None
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 回答\n知识检索超时，请稍后重试，或减少知识库范围/降低问题复杂度。",
+            (
+                [
+                    "只查询一个知识库再试一次",
+                    "把问题拆成更短的子问题",
+                    "调低 top_k 或缩小文档过滤范围",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
     state["sources"] = sources
+    state["top_similarity_score"] = max((item.score for item in sources), default=None)
+    state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
 
     if not sources:
+        state["tool_calls"] = []
+        state["citations"] = []
+        state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
-            "## 回答\n未检索到足够相关内容，请尝试换一种问法或降低阈值。",
-            [
-                "能帮我重写查询以提高召回吗？",
-                "阈值设置为多少更合适？",
-                "如何查看知识库中的原始文档？",
-            ],
+            f"## 回答\n{settings.dialogue.kb_fallback_message}",
+            (
+                [
+                    "能帮我重写查询以提高召回吗？",
+                    "阈值设置为多少更合适？",
+                    "如何查看知识库中的原始文档？",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
         )
         return state
 
     context_blocks = []
     for idx, source in enumerate(sources, start=1):
-        context_blocks.append(f"[S{idx}] score={source.score}\n{source.content}")
+        kb_name = source.metadata.get("knowledge_base_name", "未知知识库")
+        context_blocks.append(f"[S{idx}] kb={kb_name} score={source.score}\n{source.content}")
 
-    answer_prompt = [
-        {
-            "role": "system",
-            "content": (
-                "你是知识库问答助手。请仅基于给定上下文回答，使用 Markdown。"
-                "如果上下文不足要明确说明。回答后引用来源编号如 [S1]。"
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"问题：{question}\n\n"
-                f"检索重写：{rewritten}\n\n"
-                f"上下文：\n" + "\n\n".join(context_blocks)
-            ),
-        },
-    ]
-    answer = llm_gateway.generate(answer_prompt, model=state["model"], temperature=state["temperature"])
+    answer = ""
+    use_llm_enhancement = state["enable_llm_enhancement"] and llm_gateway.enabled
+    answer_timed_out = False
+    if use_llm_enhancement:
+        answer_prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "你是知识库问答助手。请仅基于给定上下文回答，使用 Markdown。"
+                    "如果上下文不足要明确说明。回答后引用来源编号如 [S1]。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"问题：{question}\n\n"
+                    f"检索重写：{rewritten}\n\n"
+                    f"上下文：\n" + "\n\n".join(context_blocks)
+                ),
+            },
+        ]
+        try:
+            answer = llm_gateway.generate(
+                answer_prompt,
+                model=state["model"],
+                temperature=state["temperature"],
+                timeout_seconds=state["answer_generation_timeout_seconds"],
+            )
+        except OperationTimeoutError:
+            answer_timed_out = True
+            answer = ""
+        if answer.startswith("当前未配置外部 LLM"):
+            use_llm_enhancement = False
 
-    followups = [
-        "这个结论的依据分别来自哪些段落？",
-        "如果换一种检索阈值，结果会有什么变化？",
-        "能按步骤给出可执行建议吗？",
-    ]
-    state["answer_markdown"] = _build_markdown_with_followups(f"## 回答\n{answer}", followups)
+    if not use_llm_enhancement:
+        answer = _build_rule_spliced_answer(question=question, sources=sources)
+    elif answer_timed_out:
+        answer = "提示：答案生成超时，以下返回基于检索结果的快速摘要。\n\n" + _build_rule_spliced_answer(
+            question=question,
+            sources=sources,
+        )
+
+    answer = _normalize_markdown(answer)
+    citations, sources_block = _build_citations(sources)
+    state["citations"] = citations
+
+    confidence = state["top_similarity_score"]
+    confidence_block = f"- 最高相似度: `{confidence}`" if confidence is not None else "- 最高相似度: `N/A`"
+
+    formatted_answer = (
+        "## 核心答案\n"
+        f"{answer}\n\n"
+        "## 引用来源\n"
+        + "\n".join(sources_block)
+        + "\n\n"
+        "## 相似度得分\n"
+        f"{confidence_block}"
+    )
+
+    followups = (
+        _build_followups(
+            question=question,
+            sources=sources,
+            model=state["model"],
+            temperature=state["temperature"],
+            enable_llm=state["enable_llm_enhancement"],
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+        if state["enable_followup_guidance"]
+        else []
+    )
+    state["answer_markdown"] = _build_markdown_with_followups(formatted_answer, followups)
+    return state
+
+
+def _tool_use_node(state: AgentState) -> AgentState:
+    def _fallback_to_knowledge_then_general(reason: str) -> AgentState:
+        note_prefix = f"## 路由说明\n{reason}\n\n"
+        if state.get("knowledge_bases"):
+            kb_state = _knowledge_node(state)
+            if kb_state.get("sources"):
+                kb_state["answer_markdown"] = note_prefix + kb_state["answer_markdown"]
+                return kb_state
+        general_state = _general_node(state)
+        general_state["answer_markdown"] = note_prefix + general_state["answer_markdown"]
+        return general_state
+
+    question = state["corrected_question"]
+    is_netease_query = _is_netease_question(question)
+
+    state["citations"] = []
+    state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
+    state["rewritten_query"] = state["corrected_question"]
+
+    tools = _resolve_openai_tools(state)
+    picked_name, picked_args = _llm_pick_tool(state, tools)
+    if not picked_name:
+        picked_name, picked_args = _rule_pick_tool(state, tools)
+
+    if not picked_name:
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general("未匹配到可执行的网易云接口方法，已回退到知识库/大模型路径。")
+
+        state["tool_calls"] = []
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 工具路由\n未匹配到可执行工具，已回退到通用对话流程。",
+            (
+                ["你希望我调用哪个工具？", "是否需要我改为知识库检索？", "是否传入 dataset_ref 执行数据分析？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        state["intent"] = "general_chat"
+        return _general_node(state)
+
+    tool_call = {
+        "id": f"call_{uuid4().hex[:12]}",
+        "type": "function",
+        "function": {
+            "name": picked_name,
+            "arguments": json.dumps(picked_args, ensure_ascii=False),
+        },
+    }
+    state["tool_calls"] = [tool_call]
+
+    parsed_arguments = parse_tool_arguments(tool_call["function"]["arguments"])
+    is_netease_tool = picked_name.startswith("netease_")
+    if is_netease_tool:
+        parsed_arguments.setdefault("auto_ingest_to_kb", True)
+        if "knowledge_base_id" not in parsed_arguments and state.get("knowledge_bases"):
+            parsed_arguments["knowledge_base_id"] = state["knowledge_bases"][0].id
+
+    if not tool_registry.has_tool(picked_name):
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general(
+                f"路由到了工具 `{picked_name}`，但该工具未注册，已回退到知识库/大模型路径。"
+            )
+
+        state["answer_markdown"] = _build_markdown_with_followups(
+            "## 工具调用规划\n"
+            f"已生成工具调用：`{picked_name}`，但该工具未在平台注册中心中找到可执行定义。\n"
+            "请注册该工具或由业务后端接管执行。",
+            (
+                ["请展示这次 tool_calls JSON", "如何注册新工具到 tools.yaml？", "可以改用 pandas_analyzer 吗？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
+
+    try:
+        execution = tool_registry.execute(
+            name=picked_name,
+            arguments=parsed_arguments,
+            question=state["corrected_question"],
+            dataset_ref=state.get("dataset_ref"),
+            model=state["model"],
+            temperature=state["temperature"],
+            db=state["db"],
+            knowledge_bases=state.get("knowledge_bases", []),
+        )
+
+        if is_netease_tool:
+            tool_markdown = str(execution.get("output_markdown") or "## 网易云工具执行结果\n执行完成。")
+            tool_markdown = _normalize_markdown(tool_markdown)
+
+            if state.get("knowledge_bases"):
+                raw_tool_result = json.dumps(execution.get("result", {}), ensure_ascii=False)
+                state["user_question"] = (
+                    state["user_question"]
+                    + "\n\n请结合以下网易云实时结果进行知识库检索并回答：\n"
+                    + raw_tool_result[:1500]
+                )
+
+                kb_state = _knowledge_node(state)
+                if kb_state.get("sources"):
+                    kb_state["answer_markdown"] = "## 网易云实时结果\n" + tool_markdown + "\n\n" + kb_state[
+                        "answer_markdown"
+                    ]
+                    return kb_state
+
+                # 知识库没有命中时，直接回退到大模型生成
+                general_state = _general_node(state)
+                general_state["answer_markdown"] = (
+                    "## 网易云实时结果\n"
+                    + tool_markdown
+                    + "\n\n"
+                    + general_state["answer_markdown"]
+                )
+                return general_state
+
+            # 无可用知识库时，直接基于工具结果生成答案
+            if state["enable_llm_enhancement"] and llm_gateway.enabled:
+                prompt = [
+                    {
+                        "role": "system",
+                        "content": "你是音乐问答助手。请基于给定工具结果，用中文Markdown给出精炼且可执行的回答。",
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"用户问题：{question}\n\n"
+                            "工具结果(JSON)：\n"
+                            + json.dumps(execution.get("result", {}), ensure_ascii=False)
+                        ),
+                    },
+                ]
+                try:
+                    enhanced = llm_gateway.generate(
+                        prompt,
+                        model=state["model"],
+                        temperature=state["temperature"],
+                        timeout_seconds=state["answer_generation_timeout_seconds"],
+                    )
+                except OperationTimeoutError:
+                    enhanced = ""
+
+                if enhanced and not enhanced.startswith("当前未配置外部 LLM"):
+                    state["answer_markdown"] = _build_markdown_with_followups(
+                        "## 网易云实时结果\n"
+                        + tool_markdown
+                        + "\n\n## 美化回答\n"
+                        + _normalize_markdown(enhanced),
+                        (
+                            ["要不要我把结果结构化成表格？", "是否需要推荐相似歌曲？", "是否保存到知识库供后续检索？"]
+                            if state["enable_followup_guidance"]
+                            else []
+                        ),
+                    )
+                    return state
+
+            state["answer_markdown"] = _build_markdown_with_followups(
+                "## 网易云实时结果\n" + tool_markdown,
+                (
+                    ["要不要我继续检索你本地知识库？", "是否需要我推荐相似歌曲？", "要不要把结果写入知识库？"]
+                    if state["enable_followup_guidance"]
+                    else []
+                ),
+            )
+            return state
+
+        answer = execution.get("output_markdown") or "## 工具执行结果\n执行完成。"
+        state["answer_markdown"] = _build_markdown_with_followups(
+            str(answer),
+            (
+                ["能解释这个结果的业务含义吗？", "是否需要继续生成图表建议？", "可以把执行参数导出吗？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+    except ToolExecutionError as exc:
+        if is_netease_query:
+            return _fallback_to_knowledge_then_general(f"网易云工具调用失败：{exc}。已回退到知识库/大模型路径。")
+
+        state["answer_markdown"] = _build_markdown_with_followups(
+            f"## 工具执行失败\n{exc}",
+            (
+                ["请检查工具参数是否完整", "是否切换到知识库问答模式？", "请展示推荐的请求参数模板"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+
     return state
 
 
 def _pandas_node(state: AgentState) -> AgentState:
-    question = state["user_question"]
+    question = state["corrected_question"]
+    state["tool_calls"] = []
     dataset_ref = state["dataset_ref"]
     if not dataset_ref:
+        state["citations"] = []
         state["sources"] = []
+        state["top_similarity_score"] = None
         state["answer_markdown"] = _build_markdown_with_followups(
             "## 数据分析结果\n未提供 `dataset_ref`，无法执行 Pandas 分析。",
-            ["如何传入 dataset_ref？", "支持哪些文件格式？", "如何查看样例分析问题？"],
+            (
+                ["如何传入 dataset_ref？", "支持哪些文件格式？", "如何查看样例分析问题？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
         )
         return state
 
@@ -182,9 +833,17 @@ def _pandas_node(state: AgentState) -> AgentState:
         {"role": "user", "content": f"问题：{question}"},
     ]
 
-    generated_code = llm_gateway.generate(code_prompt, model=state["model"], temperature=0)
+    try:
+        generated_code = llm_gateway.generate(
+            code_prompt,
+            model=state["model"],
+            temperature=0,
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+    except OperationTimeoutError:
+        generated_code = ""
     generated_code = _strip_python_fence(generated_code)
-    if generated_code.startswith("当前未配置外部 LLM"):
+    if not generated_code or generated_code.startswith("当前未配置外部 LLM"):
         generated_code = (
             "result = {\n"
             "    'rows': int(df.shape[0]),\n"
@@ -211,18 +870,85 @@ def _pandas_node(state: AgentState) -> AgentState:
             "能帮我找出异常值并解释吗？",
             "把这次分析转成可视化建议。",
         ]
-        state["answer_markdown"] = _build_markdown_with_followups(answer, followups)
+        state["answer_markdown"] = _build_markdown_with_followups(
+            answer,
+            followups if state["enable_followup_guidance"] else [],
+        )
     except SandboxError as exc:
         state["answer_markdown"] = _build_markdown_with_followups(
             f"## 数据分析结果\n沙箱执行失败：`{exc}`",
-            ["如何修复数据格式问题？", "可以先看前 10 行样本吗？", "如何换一个更简单的分析任务？"],
+            (
+                ["如何修复数据格式问题？", "可以先看前 10 行样本吗？", "如何换一个更简单的分析任务？"]
+                if state["enable_followup_guidance"]
+                else []
+            ),
         )
 
+    state["citations"] = []
     state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
+    return state
+
+
+def _knowledge_base_management_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
+    state["citations"] = []
+    state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
+    state["rewritten_query"] = state["corrected_question"]
+    state["answer_markdown"] = _build_markdown_with_followups(
+        "## 知识库管理引导\n"
+        "检测到你在进行知识库管理操作。可直接调用以下接口：\n"
+        "- `POST /api/v1/knowledge-bases/`：创建知识库\n"
+        "- `GET /api/v1/knowledge-bases/`：查看可用知识库\n"
+        "\n"
+        "如果你告诉我具体目标（例如“创建一个葡萄知识库”），我可以帮你生成可直接执行的请求参数。",
+        (
+            [
+                "帮我创建一个知识库请求体",
+                "如何给知识库上传文档？",
+                "如何删除不再使用的知识库？",
+            ]
+            if state["enable_followup_guidance"]
+            else []
+        ),
+    )
+    return state
+
+
+def _system_help_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
+    state["citations"] = []
+    state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
+    state["rewritten_query"] = state["corrected_question"]
+    state["answer_markdown"] = _build_markdown_with_followups(
+        "## 系统帮助\n"
+        "可用功能包括：\n"
+        "- 知识库问答：`POST /api/v1/chat/completions`\n"
+        "- 多知识库检索：传 `knowledge_base_ids` 或留空默认检索全部有权限知识库\n"
+        "- 检索过滤：传 `retrieval_filter.document_types/uploaded_after/uploaded_before`\n"
+        "- 语音转写：`POST /api/v1/chat/asr/transcribe`\n"
+        "\n"
+        "如果你说出你的目标（比如“我要按 PDF 且最近 7 天文档检索”），我可以直接给你请求示例。",
+        (
+            [
+                "给我一个多知识库检索示例",
+                "如何设置相似度阈值？",
+                "如何清空会话上下文？",
+            ]
+            if state["enable_followup_guidance"]
+            else []
+        ),
+    )
     return state
 
 
 def _general_node(state: AgentState) -> AgentState:
+    state["tool_calls"] = []
     prompt = [
         {
             "role": "system",
@@ -232,14 +958,29 @@ def _general_node(state: AgentState) -> AgentState:
 
     for item in state["history"][-12:]:
         prompt.append({"role": item.role, "content": item.content})
-    prompt.append({"role": "user", "content": state["user_question"]})
+    prompt.append({"role": "user", "content": state["corrected_question"]})
 
-    answer = llm_gateway.generate(prompt, model=state["model"], temperature=state["temperature"])
+    try:
+        answer = llm_gateway.generate(
+            prompt,
+            model=state["model"],
+            temperature=state["temperature"],
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+    except OperationTimeoutError:
+        answer = "当前回答生成超时，请稍后重试，或把问题拆成更短的一轮继续提问。"
+    state["citations"] = []
     state["answer_markdown"] = _build_markdown_with_followups(
         f"## 回答\n{answer}",
-        ["能再给一个更简短版本吗？", "可以给我一个示例吗？", "这个方案的风险点有哪些？"],
+        (
+            ["能再给一个更简短版本吗？", "可以给我一个示例吗？", "这个方案的风险点有哪些？"]
+            if state["enable_followup_guidance"]
+            else []
+        ),
     )
     state["sources"] = []
+    state["top_similarity_score"] = None
+    state["searched_knowledge_base_ids"] = []
     return state
 
 
@@ -251,7 +992,10 @@ def build_chat_graph():
     graph = StateGraph(AgentState)
     graph.add_node("intent_router", _intent_node)
     graph.add_node("knowledge_query", _knowledge_node)
+    graph.add_node("tool_use", _tool_use_node)
     graph.add_node("pandas_analyzer", _pandas_node)
+    graph.add_node("knowledge_base_management", _knowledge_base_management_node)
+    graph.add_node("system_help", _system_help_node)
     graph.add_node("general_chat", _general_node)
 
     graph.set_entry_point("intent_router")
@@ -260,12 +1004,18 @@ def build_chat_graph():
         _route,
         {
             "knowledge_query": "knowledge_query",
+            "tool_use": "tool_use",
             "pandas_analyzer": "pandas_analyzer",
+            "knowledge_base_management": "knowledge_base_management",
+            "system_help": "system_help",
             "general_chat": "general_chat",
         },
     )
     graph.add_edge("knowledge_query", END)
+    graph.add_edge("tool_use", END)
     graph.add_edge("pandas_analyzer", END)
+    graph.add_edge("knowledge_base_management", END)
+    graph.add_edge("system_help", END)
     graph.add_edge("general_chat", END)
 
     return graph.compile()

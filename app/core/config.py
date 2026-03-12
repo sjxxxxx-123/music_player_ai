@@ -7,7 +7,7 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config" / "config.yaml"
@@ -19,6 +19,7 @@ load_dotenv(BASE_DIR / ".env")
 class AppSettings(BaseModel):
     name: str = "AI Knowledge Base Platform"
     version: str = "0.1.0"
+    external_prefix_aliases: list[str] = Field(default_factory=list)
 
 
 class DatabaseSettings(BaseModel):
@@ -35,6 +36,8 @@ class ModelSettings(BaseModel):
     model_root_path: str
     default_embedding_model: str
 
+    model_config = ConfigDict(protected_namespaces=())
+
 
 class VectorDBSettings(BaseModel):
     chroma_persist_path: str
@@ -42,9 +45,49 @@ class VectorDBSettings(BaseModel):
 
 class ChatSettings(BaseModel):
     default_model: str = "qwen-3.5-plus"
+    routing_model: str = "qwen-turbo"
+    tool_call_model: str = "qwen-turbo"
+    pandas_generation_model: str = "qwen-max"
+    tools_registry_file: str = "./data/tools/tools.yaml"
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     score_threshold: float = Field(default=0.55, ge=0.0)
+    retrieval_timeout_seconds: int = Field(default=8, ge=1, le=120)
+    answer_generation_timeout_seconds: int = Field(default=20, ge=1, le=300)
+    max_answer_chars: int = Field(default=500, ge=100, le=5000)
     sse_chunk_size: int = Field(default=40, ge=1)
+    max_context_rounds: int = Field(default=10, ge=1, le=100)
+    max_context_tokens: int = Field(default=3000, ge=128, le=50000)
+    quick_questions: list[str] = Field(
+        default_factory=lambda: [
+            "知识库中有多少份文档？",
+            "请概述当前知识库的核心主题。",
+            "葡萄的主要品种有哪些？",
+        ]
+    )
+
+
+class DialogueSettings(BaseModel):
+    kb_fallback_message: str = "未在知识库中找到相关答案，请换个问题试试。"
+    sensitive_words_enabled: bool = True
+    sensitive_words_replacement: str = "*"
+    sensitive_words_file: str = "./data/rules/sensitive_words.txt"
+    keyword_rules_enabled: bool = True
+    keyword_rules_file: str = "./data/rules/dialogue_rules.json"
+    refusal_enabled: bool = True
+    refusal_config_file: str = "./data/rules/refusal_config.json"
+    refusal_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "政治敏感",
+            "仇恨",
+            "暴力",
+            "色情",
+            "恶意攻击",
+            "辱骂",
+            "外挂",
+            "刷单",
+        ]
+    )
+    refusal_message: str = "该问题不在可回答范围内，请咨询平台业务相关内容。"
 
 
 class MemorySettings(BaseModel):
@@ -56,6 +99,11 @@ class MemorySettings(BaseModel):
 class PandasAnalyzerSettings(BaseModel):
     dataset_root_path: str = "./data/datasets"
     execution_timeout_seconds: int = Field(default=12, ge=1, le=120)
+
+
+class ASRSettings(BaseModel):
+    model: str = "whisper-1"
+    max_audio_size_mb: int = Field(default=20, ge=1, le=200)
 
 
 class UploadSettings(BaseModel):
@@ -76,8 +124,10 @@ class Settings(BaseModel):
     models: ModelSettings
     vector_db: VectorDBSettings
     chat: ChatSettings = Field(default_factory=ChatSettings)
+    dialogue: DialogueSettings = Field(default_factory=DialogueSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     pandas_analyzer: PandasAnalyzerSettings = Field(default_factory=PandasAnalyzerSettings)
+    asr: ASRSettings = Field(default_factory=ASRSettings)
     upload: UploadSettings
     cors: CORSSettings
 
