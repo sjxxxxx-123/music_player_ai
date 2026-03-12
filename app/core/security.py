@@ -7,6 +7,7 @@ from fastapi import HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from passlib.exc import UnknownHashError
 
 from app.core.config import settings
 
@@ -17,12 +18,16 @@ ACCESS_TOKEN_EXPIRE_MINUTES = settings.security.access_token_expire_minutes
 if not SECRET_KEY:
     raise RuntimeError("JWT secret key is empty. Check config or environment variables.")
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# Accept legacy bcrypt_sha256 hashes and current bcrypt hashes.
+pwd_context = CryptContext(schemes=["bcrypt", "bcrypt_sha256"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except (UnknownHashError, ValueError, TypeError):
+        return False
 
 
 def get_password_hash(password: str) -> str:
