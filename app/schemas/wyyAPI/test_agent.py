@@ -1,7 +1,7 @@
 import os
 from dotenv import load_dotenv
 from langchain.agents import create_agent
-from langchain_core.tools import Tool
+from langchain_core.tools import Tool, StructuredTool
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 try:
