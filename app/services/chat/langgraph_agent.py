@@ -114,7 +114,23 @@ def _to_int(value) -> int | None:
         return None
 
 
-_NETEASE_KEYWORDS = ["网易云", "音乐", "歌曲", "歌单", "歌手", "专辑", "歌词", "搜歌", "听歌", "周杰伦"]
+_NETEASE_KEYWORDS = [
+    "网易云",
+    "音乐",
+    "歌曲",
+    "歌单",
+    "歌手",
+    "专辑",
+    "歌词",
+    "评论",
+    "热评",
+    "乐评",
+    "评价",
+    "弹幕",
+    "搜歌",
+    "听歌",
+    "周杰伦",
+]
 
 
 def _is_netease_question(text: str) -> bool:
@@ -130,6 +146,38 @@ def _first_positive_int_from_text(text: str) -> int | None:
     if value is None or value <= 0:
         return None
     return value
+
+
+def _extract_song_name_for_comment(text: str) -> str:
+    cleaned = text.strip()
+    patterns = [
+        r"网易云",
+        r"音乐",
+        r"歌曲",
+        r"评论区?",
+        r"热评",
+        r"乐评",
+        r"评价",
+        r"弹幕",
+        r"评论",
+        r"帮我",
+        r"请",
+        r"一下",
+        r"看下",
+        r"看看",
+        r"查一下",
+        r"查下",
+        r"查询",
+        r"查",
+        r"获取",
+        r"搜索",
+        r"搜",
+        r"的",
+    ]
+    for pattern in patterns:
+        cleaned = re.sub(pattern, " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,:;!?，。；：！？")
+    return cleaned or text.strip()
 
 
 def _source_preview_url(source: SourceItem) -> str | None:
@@ -307,6 +355,12 @@ def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, d
 
     if any(item in lowered for item in _NETEASE_KEYWORDS):
         maybe_id = _first_positive_int_from_text(question)
+
+        if any(item in lowered for item in ["评论", "热评", "评论区", "乐评", "评价", "弹幕"]):
+            if "netease_get_song_comments_by_id" in tool_names and maybe_id is not None:
+                return "netease_get_song_comments_by_id", {"song_id": maybe_id}
+            if "netease_get_song_comments_by_name" in tool_names:
+                return "netease_get_song_comments_by_name", {"song_name": _extract_song_name_for_comment(question)}
 
         if "netease_get_song_lyric" in tool_names and any(item in lowered for item in ["歌词", "lyric"]):
             if maybe_id is not None:

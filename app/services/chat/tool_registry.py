@@ -22,6 +22,8 @@ from app.services.chat.netease_tools import (
     get_artist_info,
     get_similar_songs,
     get_song_artists,
+    get_song_comments_by_id,
+    get_song_comments_by_name,
     get_song_lyric,
     search_song,
     search_suggest,
@@ -133,6 +135,37 @@ _NETEASE_BUILTIN_TOOLS: list[dict[str, Any]] = [
                 "knowledge_base_id": {"type": "integer", "description": "目标知识库ID（可选）"},
             },
             "required": ["song_ids"],
+        },
+    },
+    {
+        "name": "netease_get_song_comments_by_id",
+        "description": "根据歌曲ID查询评论（支持分页）。",
+        "args_schema": {
+            "type": "object",
+            "properties": {
+                "song_id": {"type": "integer", "description": "歌曲ID"},
+                "limit": {"type": "integer", "description": "评论条数，1-500", "default": 50},
+                "offset": {"type": "integer", "description": "分页偏移", "default": 0},
+                "auto_ingest_to_kb": {"type": "boolean", "description": "是否自动写入知识库向量库", "default": False},
+                "knowledge_base_id": {"type": "integer", "description": "目标知识库ID（可选）"},
+            },
+            "required": ["song_id"],
+        },
+    },
+    {
+        "name": "netease_get_song_comments_by_name",
+        "description": "根据歌曲名（可选歌手）搜索并获取评论。",
+        "args_schema": {
+            "type": "object",
+            "properties": {
+                "song_name": {"type": "string", "description": "歌曲名称"},
+                "artist": {"type": "string", "description": "歌手名称（可选）"},
+                "limit": {"type": "integer", "description": "评论条数，1-500", "default": 50},
+                "offset": {"type": "integer", "description": "分页偏移", "default": 0},
+                "auto_ingest_to_kb": {"type": "boolean", "description": "是否自动写入知识库向量库", "default": False},
+                "knowledge_base_id": {"type": "integer", "description": "目标知识库ID（可选）"},
+            },
+            "required": ["song_name"],
         },
     },
 ]
@@ -341,6 +374,24 @@ class ToolRegistry:
                 raise ToolExecutionError("netease_get_song_artists requires non-empty song_ids.")
             payload = get_song_artists(song_ids=song_ids)
             query_label = f"song_ids={','.join(str(x) for x in song_ids)}"
+        elif name == "netease_get_song_comments_by_id":
+            song_id = _to_int(arguments.get("song_id"))
+            if song_id is None or song_id <= 0:
+                raise ToolExecutionError("netease_get_song_comments_by_id requires positive song_id.")
+            limit = _to_int(arguments.get("limit")) or 50
+            offset = _to_int(arguments.get("offset")) or 0
+            payload = get_song_comments_by_id(song_id=song_id, limit=limit, offset=offset)
+            query_label = f"song_id={song_id}"
+        elif name == "netease_get_song_comments_by_name":
+            song_name = str(arguments.get("song_name") or "").strip()
+            if not song_name:
+                raise ToolExecutionError("netease_get_song_comments_by_name requires song_name.")
+            artist_value = arguments.get("artist")
+            artist = str(artist_value).strip() if isinstance(artist_value, str) and artist_value.strip() else None
+            limit = _to_int(arguments.get("limit")) or 50
+            offset = _to_int(arguments.get("offset")) or 0
+            payload = get_song_comments_by_name(song_name=song_name, artist=artist, limit=limit, offset=offset)
+            query_label = f"song_name={song_name}" if not artist else f"song_name={song_name},artist={artist}"
         else:
             raise ToolExecutionError(f"Unsupported netease tool: {name}")
 
