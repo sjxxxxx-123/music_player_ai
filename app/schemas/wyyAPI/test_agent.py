@@ -1,9 +1,7 @@
 import os
-
 from dotenv import load_dotenv
-
 from langchain.agents import create_agent
-from langchain_core.tools import Tool
+from langchain_core.tools import Tool, StructuredTool
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 try:
@@ -21,7 +19,7 @@ try:
         update_knowledge_base_local,
         delete_knowledge_base_local,
         clone_knowledge_base_local,
-        denglu,
+        denglu,get_song_comments_by_id,get_song_comments_by_name
     )
 except ImportError:
     from APItools import (
@@ -38,7 +36,7 @@ except ImportError:
         update_knowledge_base_local,
         delete_knowledge_base_local,
         clone_knowledge_base_local,
-        denglu,
+        denglu,get_song_comments_by_id,get_song_comments_by_name
     )
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -147,6 +145,17 @@ def create_agents(chatLLM):
             func=clone_knowledge_base_local,
             description="克隆本地知识库。参数示例：source_kb_id、new_name、description、department、owner_name、owner_id、embedding_model_name、include_documents、include_vectors"
         ),
+        Tool(
+            name="get_song_comments_by_id",
+            func=get_song_comments_by_id,
+            description="根据歌曲 ID 查询歌曲的评论，参数 song_id 为歌曲 ID"
+        ),
+        StructuredTool.from_function(
+            func=get_song_comments_by_name,
+            name="get_song_comments_by_name",
+            description="通过歌曲名（可附带歌手名）搜索歌曲的评论。参数 song_name 为字符串（必选），artist 为歌手名（可选）。"
+        ),
+
     ]
     agent = create_agent(chatLLM, tools)
     return agent
