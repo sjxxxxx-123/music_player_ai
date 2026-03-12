@@ -12,7 +12,7 @@ from APItools import (
     get_style_detail,
     get_similar_songs,
     get_singer_complete_info,
-    get_song_artists, denglu
+    get_song_artists, denglu,get_song_comments_by_id,get_song_comments_by_name
 )
 API_KEY = os.environ.get("API_KEY")
 chatLLM = ChatOpenAI(
@@ -72,12 +72,25 @@ def create_agents(chatLLM):
             func=get_song_artists,
             description="根据歌曲 ID 查询对应的歌手 ID 和名称，参数 song_ids 为歌曲 ID（支持多个，用逗号分隔）"
         ),
+        Tool(
+            name="get_song_comments_by_id",
+            func=get_song_comments_by_id,
+            description="根据歌曲 ID 查询歌曲的评论，参数 song_id 为歌曲 ID"
+        ),
+        StructuredTool.from_function(
+            func=get_song_comments_by_name,
+            name="get_song_comments_by_name",
+            description="通过歌曲名（可附带歌手名）搜索歌曲的评论。参数 song_name 为字符串（必选），artist 为歌手名（可选）。"
+        ),
+
     ]
     agent = create_agent(chatLLM, tools)
     return agent
+
 if __name__ == '__main__':
-    PHONE_NUMBER = "18291009742"  # 替换为你的手机号
+    PHONE_NUMBER = "18291009742"
 
     denglu(PHONE_NUMBER)
     agent = create_agents(chatLLM)
-    res = agent.invoke({"messages": [HumanMessage("搜索歌曲稻香")]})
+    res = agent.invoke({"messages": [HumanMessage("获取歌曲ID为186016的评论")]})
+    print(res)
