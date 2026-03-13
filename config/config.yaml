@@ -77,9 +77,19 @@ upload:
   max_file_size_mb: 20
   allowed_extensions:
     - pdf
+    - doc
     - txt
     - md
     - docx
+    - csv
+    - xlsx
+    - xslx
+    - mid
+    - midi
+    - musicxml
+    - mxl
+    - xml
+    - abc
 
 cors:
   allow_origins:

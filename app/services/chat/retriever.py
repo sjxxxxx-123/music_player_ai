@@ -145,6 +145,14 @@ def _matches_filter(metadata: dict[str, Any], retrieval_filter: RetrievalFilter 
     return True
 
 
+def _is_conversation_source(metadata: dict[str, Any]) -> bool:
+    source = str(metadata.get("source") or "").strip().lower()
+    if source == "conversation_chat":
+        return True
+    doc_type = _extract_doc_type(metadata)
+    return doc_type == "conversation"
+
+
 def resolve_target_knowledge_bases(
     *,
     db: Session,
@@ -242,7 +250,13 @@ def retrieve_knowledge_sources(
                 )
             )
 
-    sources.sort(key=lambda item: item.score, reverse=True)
+    # Prefer uploaded/source documents over conversation-ingested turns.
+    sources.sort(
+        key=lambda item: (
+            1 if _is_conversation_source(item.metadata) else 0,
+            -item.score,
+        )
+    )
     deduplicated: list[SourceItem] = []
     seen: set[str] = set()
     for item in sources:

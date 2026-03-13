@@ -27,6 +27,8 @@ _LANGUAGE_ALIASES = {
     "english": "en",
 }
 
+_DEFAULT_COMPOSITION_AUDIO_MODEL = "qwen-audio-turbo-latest"
+
 
 class ASRServiceError(Exception):
     def __init__(self, message: str, status_code: int = 500) -> None:
@@ -120,6 +122,17 @@ def _get_error_message(payload: Any) -> str:
     return ""
 
 
+def _resolve_audio_credentials(*, prefer_qwen: bool) -> tuple[str | None, str | None]:
+    qwen_api_key = os.getenv("QWEN_API_KEY")
+    qwen_base_url = os.getenv("QWEN_BASE_URL")
+    asr_api_key = os.getenv("ASR_API_KEY")
+    asr_base_url = os.getenv("ASR_BASE_URL")
+
+    if prefer_qwen:
+        return qwen_api_key or asr_api_key, qwen_base_url or asr_base_url
+    return asr_api_key or qwen_api_key, asr_base_url or qwen_base_url
+
+
 async def transcribe_audio(
     *,
     filename: str,
@@ -202,5 +215,93 @@ async def transcribe_audio(
     except httpx.RequestError as exc:
         raise ASRServiceError(
             "ASR 上游连接失败，请检查 ASR_BASE_URL、网络或代理设置。",
+            status_code=502,
+        ) from exc
+
+
+async def analyze_reference_audio(
+    *,
+    filename: str,
+    file_bytes: bytes,
+    content_type: str | None = None,
+) -> dict[str, Any]:
+    """分析参考音频，输出作曲相关的结构化 markdown 文本。"""
+    _ensure_audio_file(filename, file_bytes)
+
+    api_key, base_url = _resolve_audio_credentials(prefer_qwen=True)
+    model = os.getenv("COMPOSITION_AUDIO_MODEL") or _DEFAULT_COMPOSITION_AUDIO_MODEL
+
+    if not api_key:
+        raise ASRServiceError("未配置 QWEN_API_KEY 或 ASR_API_KEY。", status_code=500)
+
+    endpoint_base = _resolve_dashscope_native_base(base_url)
+    endpoint = f"{endpoint_base}/services/aigc/multimodal-generation/generation"
+    prompt = (
+        "请分析这段音乐demo，并严格使用中文 Markdown 输出：\n"
+        "1) `## Demo 分析概览`：调性、拍号、速度（BPM）、情绪\n"
+        "2) `## 主要和弦`：列出常见和弦\n"
+        "3) `## Roman Numeral 走向`：给出常见走向\n"
+        "4) `## 常见旋律音程`：给出主要音程\n"
+        "5) `## 作曲建议`：给出可执行建议\n"
+        "若无法确定某项，请写“未知”并继续分析其余项。"
+    )
+
+    payload = {
+        "model": model,
+        "input": {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"text": prompt},
+                        {"audio": _build_data_uri(filename, file_bytes, content_type)},
+                    ],
+                }
+            ]
+        },
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            response = await client.post(
+                endpoint,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+        data = response.json() if response.content else {}
+
+        if response.status_code >= 400:
+            detail = _get_error_message(data)
+            if response.status_code == 401:
+                raise ASRServiceError("音频分析服务认证失败，请检查 API Key。", status_code=401)
+            if response.status_code == 403:
+                raise ASRServiceError("当前账号无权访问音频分析模型，请检查模型权限。", status_code=403)
+            if response.status_code == 404:
+                raise ASRServiceError("音频分析模型不可用，请检查 COMPOSITION_AUDIO_MODEL。", status_code=404)
+            if response.status_code == 429:
+                raise ASRServiceError("音频分析请求过于频繁，请稍后重试。", status_code=429)
+            if response.status_code >= 500:
+                raise ASRServiceError("音频分析服务暂时不可用，请稍后重试。", status_code=502)
+            raise ASRServiceError(
+                f"音频分析失败：{detail or 'bad request'}",
+                status_code=400,
+            )
+
+        analysis_text = _extract_transcript_text(data)
+        if not analysis_text:
+            raise ASRServiceError("音频分析结果为空，请更换音频后重试。", status_code=422)
+
+        return {
+            "analysis_markdown": analysis_text,
+            "model": model,
+        }
+    except httpx.TimeoutException as exc:
+        raise ASRServiceError("音频分析请求超时，请稍后重试。", status_code=504) from exc
+    except httpx.RequestError as exc:
+        raise ASRServiceError(
+            "音频分析上游连接失败，请检查网络或模型网关设置。",
             status_code=502,
         ) from exc

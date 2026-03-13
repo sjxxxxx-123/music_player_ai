@@ -160,7 +160,7 @@ def preview_document(
 @router.post("/{knowledge_base_id}/documents", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
 async def upload_document_to_kb(
     knowledge_base_id: int,
-    file: UploadFile = File(..., description="待上传文件（pdf/txt/md/docx）"),
+    file: UploadFile = File(..., description="待上传文件（pdf/doc/docx/csv/xlsx/txt/md/mid/midi/musicxml/mxl/xml/abc）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DocumentRead:
