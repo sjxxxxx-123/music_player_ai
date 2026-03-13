@@ -28,5 +28,4 @@ tmp/
 
 .vscode
 .idea
-
-data/knowledge_bases/metadata/
+data/knowledge_bases/metadata/*

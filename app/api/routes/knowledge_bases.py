@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -34,6 +35,21 @@ from app.services.knowledge_base_service import (
 )
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
+
+
+def _get_file_size(file_path: str) -> int | None:
+    try:
+        path = Path(file_path)
+        if not path.exists() or not path.is_file():
+            return None
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _to_document_read(document: object) -> DocumentRead:
+    payload = DocumentRead.model_validate(document)
+    return payload.model_copy(update={"file_size": _get_file_size(payload.file_path)})
 
 
 @router.post("/", response_model=KnowledgeBaseRead)
@@ -181,7 +197,7 @@ async def upload_document_to_kb(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    return DocumentRead.model_validate(doc)
+    return _to_document_read(doc)
 
 
 @router.get("/{knowledge_base_id}/documents", response_model=list[DocumentRead])
@@ -202,7 +218,7 @@ def list_documents_in_kb(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     docs = list_documents(db=db, kb_id=knowledge_base_id)
-    return [DocumentRead.model_validate(d) for d in docs]
+    return [_to_document_read(d) for d in docs]
 
 
 @router.delete("/{knowledge_base_id}/documents/{document_id}", response_model=DocumentDeleteResponse)

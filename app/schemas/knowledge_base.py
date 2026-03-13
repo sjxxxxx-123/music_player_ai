@@ -81,6 +81,7 @@ class DocumentRead(BaseModel):
     knowledge_base_id: int
     title: str
     file_path: str
+    file_size: int | None = None
     content_hash: str
     status: str
     created_at: datetime
