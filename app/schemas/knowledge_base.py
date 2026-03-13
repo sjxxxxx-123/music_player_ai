@@ -67,13 +67,26 @@ class KnowledgeBaseCloneRequest(BaseModel):
     include_vectors: bool = True
 
 
+class DocumentChunkPreview(BaseModel):
+    chunk_id: str
+    chunk_index: int
+    char_count: int
+    content: str
+
+
 class DocumentPreviewResponse(BaseModel):
     document_id: int
     knowledge_base_id: int
     title: str
     file_path: str
+    chunk_count: int = 0
     preview_text: str | None = None
+    original_text: str | None = None
+    original_text_truncated: bool = False
+    chunk_preview_truncated: bool = False
+    chunks: list[DocumentChunkPreview] = Field(default_factory=list)
     preview_url: str
+    download_url: str | None = None
 
 
 class DocumentRead(BaseModel):
@@ -82,6 +95,7 @@ class DocumentRead(BaseModel):
     title: str
     file_path: str
     file_size: int | None = None
+    chunk_count: int = 0
     content_hash: str
     status: str
     created_at: datetime
