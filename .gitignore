@@ -25,3 +25,7 @@ tmp/
 *.ogg
 *.flac
 *.pkl
+
+.vscode
+.idea
+data/knowledge_bases/metadata/*
