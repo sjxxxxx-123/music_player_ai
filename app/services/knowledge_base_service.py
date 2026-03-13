@@ -30,7 +30,7 @@ _KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
 
 def _slugify_name(name: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", name.strip())
+    normalized = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip())
     normalized = re.sub(r"_+", "_", normalized).strip("_")
     return normalized.lower() or "kb"
 

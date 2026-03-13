@@ -222,6 +222,20 @@ def parse_document(filename: str, data: bytes) -> str:
     raise ValueError(f"不支持解析文件类型 .{ext}")
 
 
+def _load_document_text(file_path: str) -> str | None:
+    path = Path(file_path)
+    if not path.exists() or not path.is_file():
+        return None
+
+    try:
+        data = path.read_bytes()
+        text = parse_document(path.name, data).strip()
+    except Exception:
+        return None
+
+    return text or None
+
+
 # ---------------------------------------------------------------------------
 # 向量化写入 Chroma
 # ---------------------------------------------------------------------------
@@ -275,6 +289,28 @@ def _embed_and_store(
         documents=chunks,
         metadatas=metadatas,
     )
+
+
+def _get_document_collection_name(db: Session, document: Document) -> str | None:
+    kb = db.get(KnowledgeBase, document.knowledge_base_id)
+    if kb is None:
+        return None
+    return kb.chroma_collection_name
+
+
+def _fetch_document_chunk_payload(
+    collection_name: str,
+    doc_id: int,
+    *,
+    include: list[str],
+) -> dict[str, Any]:
+    collection = get_chroma_client().get_collection(name=collection_name)
+    for where in ({"document_id": str(doc_id)}, {"doc_id": doc_id}):
+        payload = collection.get(where=where, include=include)
+        ids = payload.get("ids") or []
+        if ids:
+            return payload
+    return {"ids": [], "documents": [], "metadatas": []}
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +472,80 @@ async def upload_document(
         db.refresh(doc)
 
     return doc
+
+
+def build_document_preview_text(document: Document, max_chars: int = 4000) -> tuple[str | None, bool]:
+    text = _load_document_text(document.file_path)
+    if text is None:
+        return None, False
+
+    if len(text) <= max_chars:
+        return text, False
+    return text[:max_chars] + "\n...（预览已截断）", True
+
+
+def get_document_chunk_count(db: Session, document: Document) -> int:
+    collection_name = _get_document_collection_name(db, document)
+    if not collection_name:
+        return 0
+
+    try:
+        payload = _fetch_document_chunk_payload(
+            collection_name,
+            document.id,
+            include=["metadatas"],
+        )
+    except Exception:
+        return 0
+    return len(payload.get("ids") or [])
+
+
+def list_document_chunks(
+    db: Session,
+    document: Document,
+    *,
+    max_chunks: int | None = None,
+) -> list[dict[str, Any]]:
+    collection_name = _get_document_collection_name(db, document)
+    if not collection_name:
+        return []
+
+    try:
+        payload = _fetch_document_chunk_payload(
+            collection_name,
+            document.id,
+            include=["documents", "metadatas"],
+        )
+    except Exception:
+        return []
+
+    ids = list(payload.get("ids") or [])
+    documents = list(payload.get("documents") or [])
+    metadatas = list(payload.get("metadatas") or [])
+
+    items: list[dict[str, Any]] = []
+    for idx, chunk_id in enumerate(ids):
+        metadata = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+        content = str(documents[idx] or "") if idx < len(documents) else ""
+        chunk_index_raw = metadata.get("chunk_index", idx)
+        try:
+            chunk_index = int(chunk_index_raw)
+        except (TypeError, ValueError):
+            chunk_index = idx
+
+        items.append(
+            {
+                "chunk_id": str(chunk_id),
+                "chunk_index": chunk_index,
+                "char_count": len(content),
+                "content": content,
+            }
+        )
+
+    items.sort(key=lambda item: item["chunk_index"])
+    if max_chunks is not None:
+        return items[:max_chunks]
+    return items
 
 
 def list_documents(db: Session, kb_id: int) -> list[Document]:

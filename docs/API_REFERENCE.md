@@ -596,14 +596,41 @@ curl -X POST "http://127.0.0.1:8000/api/v1/knowledge-bases/1/clone" \
 
 ## `GET /api/v1/knowledge-bases/documents/{document_id}/preview`
 - 名称: `Preview Document`
-- 说明: 预览指定文档内容（用于引用点击跳转）。
+- 说明: 预览指定文档内容（返回解析后的原文片段、分块数、分块预览，用于引用点击跳转）。
 - 认证: 是（Bearer Token）
 - 响应码: `200, 404, 422`
+
+Query 参数：
+
+- `max_chars`: 原文预览最大字符数，默认 `4000`。
+- `max_chunks`: 返回的分块预览条数上限，默认 `20`。
+
+关键返回字段：
+
+- `chunk_count`: 文档总分块数。
+- `original_text`: 解析后的原文预览文本。
+- `original_text_truncated`: 原文是否被截断。
+- `chunk_preview_truncated`: 分块预览是否被截断。
+- `chunks[]`: 切分后的块列表，含 `chunk_id/chunk_index/char_count/content`。
+- `download_url`: 原始文件下载/浏览地址。
 
 调用示例：
 
 ```bash
-curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/documents/1/preview" \
+curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/documents/1/preview?max_chars=6000&max_chunks=30" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+## `GET /api/v1/knowledge-bases/documents/{document_id}/download`
+- 名称: `Download Document`
+- 说明: 下载或浏览原始文档文件。PDF 等浏览器支持的类型可直接内嵌预览。
+- 认证: 是（Bearer Token）
+- 响应码: `200, 404`
+
+调用示例：
+
+```bash
+curl -X GET "http://127.0.0.1:8000/api/v1/knowledge-bases/documents/1/download" \
   -H "Authorization: Bearer <TOKEN>"
 ```
 
