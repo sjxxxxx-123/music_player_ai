@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -8,10 +9,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.chroma import get_chroma_client
+from app.core.config import BASE_DIR
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
 from app.schemas.chat import RetrievalFilter, SourceItem
+
+_KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
 
 def _distance_to_score(distance: float) -> float:
@@ -76,6 +80,19 @@ def _to_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _is_logically_deleted(kb_id: int) -> bool:
+    path = _KB_META_DIR / f"{kb_id}.json"
+    if not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return str(payload.get("status") or "").lower() == "deleted"
 
 
 def _resolve_document_record(db: Session, kb_id: int, metadata: dict[str, Any]) -> Document | None:
@@ -167,6 +184,7 @@ def resolve_target_knowledge_bases(
         statement = statement.where(KnowledgeBase.id.in_(selected))
 
     rows = list(db.scalars(statement).all())
+    rows = [row for row in rows if not _is_logically_deleted(row.id)]
     rows.sort(key=lambda item: item.id)
     return rows
 

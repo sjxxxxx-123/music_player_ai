@@ -1,7 +1,10 @@
+from mimetypes import guess_type
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -9,6 +12,7 @@ from app.core.database import get_db
 from app.models.user import User
 from app.schemas.knowledge_base import (
     DocumentDeleteResponse,
+    DocumentChunkPreview,
     DocumentPreviewResponse,
     DocumentRead,
     KnowledgeBaseCloneRequest,
@@ -19,12 +23,14 @@ from app.schemas.knowledge_base import (
     KnowledgeBaseUpdate,
 )
 from app.services.document_service import (
+    build_document_preview_text,
     delete_document,
+    get_document_chunk_count,
     list_documents,
+    list_document_chunks,
     upload_document,
 )
 from app.services.knowledge_base_service import (
-    build_document_preview_text,
     clone_knowledge_base,
     create_knowledge_base,
     delete_knowledge_base,
@@ -34,6 +40,21 @@ from app.services.knowledge_base_service import (
 )
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
+
+
+def _get_file_size(file_path: str) -> int | None:
+    try:
+        path = Path(file_path)
+        if not path.exists() or not path.is_file():
+            return None
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def _to_document_read(document: object) -> DocumentRead:
+    payload = DocumentRead.model_validate(document)
+    return payload
 
 
 @router.post("/", response_model=KnowledgeBaseRead)
@@ -140,6 +161,8 @@ def clone_kb(
 @router.get("/documents/{document_id}/preview", response_model=DocumentPreviewResponse)
 def preview_document(
     document_id: int,
+    max_chars: int = Query(default=4000, ge=200, le=50000, description="原文预览最大字符数"),
+    max_chunks: int = Query(default=20, ge=1, le=200, description="返回的分块预览数量上限"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DocumentPreviewResponse:
@@ -147,13 +170,46 @@ def preview_document(
     if document is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
+    preview_text, preview_truncated = build_document_preview_text(document, max_chars=max_chars)
+    chunk_count = get_document_chunk_count(db=db, document=document)
+    chunk_items = list_document_chunks(db=db, document=document, max_chunks=max_chunks)
+
     return DocumentPreviewResponse(
         document_id=document.id,
         knowledge_base_id=document.knowledge_base_id,
         title=document.title,
         file_path=document.file_path,
-        preview_text=build_document_preview_text(document),
+        chunk_count=chunk_count,
+        preview_text=preview_text,
+        original_text=preview_text,
+        original_text_truncated=preview_truncated,
+        chunk_preview_truncated=chunk_count > len(chunk_items),
+        chunks=[DocumentChunkPreview.model_validate(item) for item in chunk_items],
         preview_url=f"/api/v1/knowledge-bases/documents/{document.id}/preview",
+        download_url=f"/api/v1/knowledge-bases/documents/{document.id}/download",
+    )
+
+
+@router.get("/documents/{document_id}/download")
+def download_document(
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FileResponse:
+    document = get_document_for_user(db=db, current_user=current_user, document_id=document_id)
+    if document is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    path = Path(document.file_path)
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document file not found.")
+
+    media_type = guess_type(path.name)[0] or "application/octet-stream"
+    return FileResponse(
+        path=path,
+        media_type=media_type,
+        filename=path.name,
+        headers={"Content-Disposition": f'inline; filename="{path.name}"'},
     )
 
 
@@ -181,7 +237,13 @@ async def upload_document_to_kb(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    return DocumentRead.model_validate(doc)
+    payload = _to_document_read(doc)
+    return payload.model_copy(
+        update={
+            "file_size": _get_file_size(payload.file_path),
+            "chunk_count": get_document_chunk_count(db=db, document=doc),
+        }
+    )
 
 
 @router.get("/{knowledge_base_id}/documents", response_model=list[DocumentRead])
@@ -202,7 +264,18 @@ def list_documents_in_kb(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     docs = list_documents(db=db, kb_id=knowledge_base_id)
-    return [DocumentRead.model_validate(d) for d in docs]
+    result: list[DocumentRead] = []
+    for document in docs:
+        payload = _to_document_read(document)
+        result.append(
+            payload.model_copy(
+                update={
+                    "file_size": _get_file_size(payload.file_path),
+                    "chunk_count": get_document_chunk_count(db=db, document=document),
+                }
+            )
+        )
+    return result
 
 
 @router.delete("/{knowledge_base_id}/documents/{document_id}", response_model=DocumentDeleteResponse)
