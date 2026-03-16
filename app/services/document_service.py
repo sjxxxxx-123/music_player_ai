@@ -10,6 +10,7 @@ import io
 import re
 import uuid
 from datetime import datetime, timezone
+from sqlalchemy import or_
 from pathlib import Path
 from typing import Any
 
@@ -240,10 +241,14 @@ def _load_document_text(file_path: str) -> str | None:
 # 向量化写入 Chroma
 # ---------------------------------------------------------------------------
 
-def _split_text(text: str) -> list[str]:
+def _split_text(
+    text: str,
+    chunk_size: int = _CHUNK_SIZE,
+    chunk_overlap: int = _CHUNK_OVERLAP,
+) -> list[str]:
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=_CHUNK_SIZE,
-        chunk_overlap=_CHUNK_OVERLAP,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
         separators=["\n\n", "\n", "。", "！", "？", "；", " ", ""],
     )
     return splitter.split_text(text)
@@ -401,6 +406,9 @@ async def upload_document(
     db: Session,
     kb_id: int,
     file: UploadFile,
+    *,
+    chunk_size: int = _CHUNK_SIZE,
+    chunk_overlap: int = _CHUNK_OVERLAP,
 ) -> Document:
     """上传单个文档：校验 → 落盘 → 解析 → 分块 → 写向量 → 写 DB。
 
@@ -408,6 +416,8 @@ async def upload_document(
         db: 数据库 session。
         kb_id: 目标知识库 ID。
         file: FastAPI UploadFile 对象（已通过路由层权限校验）。
+        chunk_size: 每个分块的目标字符数，默认 800。
+        chunk_overlap: 相邻分块的重叠字符数，默认 100。
 
     Returns:
         已持久化的 Document ORM 对象。
@@ -421,11 +431,19 @@ async def upload_document(
     if len(data) > max_bytes:
         raise ValueError(f"文件超过大小限制（最大 {settings.upload.max_file_size_mb} MB）")
 
-    content_hash = _sha256(data)
+    raw_content_hash = _sha256(data)
+    # 以知识库为作用域生成存储哈希，避免跨知识库上传相同文件时触发全局唯一冲突。
+    scoped_content_hash = hashlib.sha256(f"{kb_id}:{raw_content_hash}".encode("utf-8")).hexdigest()
 
-    # 拒绝重复文件（同 KB 内）
+    # 拒绝同 KB 内重复文件（兼容历史数据：旧版本可能存的是未加作用域的原始哈希）。
     existing = db.scalar(
-        select(Document).where(Document.content_hash == content_hash)
+        select(Document).where(
+            Document.knowledge_base_id == kb_id,
+            or_(
+                Document.content_hash == scoped_content_hash,
+                Document.content_hash == raw_content_hash,
+            ),
+        )
     )
     if existing is not None:
         raise ValueError("该文档已存在于知识库中（内容相同）")
@@ -446,7 +464,7 @@ async def upload_document(
         knowledge_base_id=kb_id,
         title=Path(file.filename or "document").stem,
         file_path=str(saved_path),
-        content_hash=content_hash,
+        content_hash=scoped_content_hash,
         status="processing",
     )
     db.add(doc)
@@ -455,7 +473,7 @@ async def upload_document(
 
     # 分块 + 向量化
     try:
-        chunks = _split_text(raw_text)
+        chunks = _split_text(raw_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         _embed_and_store(
             collection_name=kb.chroma_collection_name,
             doc_id=doc.id,

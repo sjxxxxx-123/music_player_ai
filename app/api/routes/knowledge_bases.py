@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -216,7 +216,9 @@ def download_document(
 @router.post("/{knowledge_base_id}/documents", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
 async def upload_document_to_kb(
     knowledge_base_id: int,
-    file: UploadFile = File(..., description="待上传文件（pdf/doc/docx/csv/xlsx/txt/md/mid/midi/musicxml/mxl/xml/abc）"),
+    file: UploadFile = File(..., description="待上传文件（pdf/txt/md/docx）"),
+    chunk_size: int = Form(default=800, ge=100, le=10000, description="每个文本块的目标字符数（默认 800）"),
+    chunk_overlap: int = Form(default=100, ge=0, le=2000, description="相邻文本块的重叠字符数（默认 100）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DocumentRead:
@@ -233,7 +235,7 @@ async def upload_document_to_kb(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
-        doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+        doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
