@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import torch
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sentence_transformers import SentenceTransformer
 
 from app.core.chroma import get_chroma_client
 from app.core.config import BASE_DIR
@@ -14,6 +17,93 @@ from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
 from app.schemas.chat import RetrievalFilter, SourceItem
+
+logger = logging.getLogger(__name__)
+
+_embedding_model = None
+_embedding_model_type = None
+
+
+def _try_load_local_model():
+    """尝试加载本地 BGE Embedding 模型"""
+    global _embedding_model, _embedding_model_type
+    try:
+        base_dir = Path(__file__).resolve().parent.parent.parent / "schemas"
+        model_path = base_dir / "local_models" / "models--BAAI--bge-base-zh-v1.5" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65"
+
+        if not model_path.exists():
+            logger.warning(f"本地模型路径不存在: {model_path}")
+            return False
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info(f"尝试加载本地 BGE 模型，设备: {device}")
+        logger.info(f"模型路径: {model_path}")
+
+        _embedding_model = SentenceTransformer(
+            model_name_or_path=str(model_path),
+            device=device,
+            cache_folder=str(base_dir / "local_models")
+        )
+        _embedding_model_type = "local_bge"
+        logger.info("✅ 本地 BGE 模型加载成功")
+        return True
+    except Exception as e:
+        logger.warning(f"❌ 本地 BGE 模型加载失败: {str(e)}")
+        return False
+
+
+def _try_load_qwen_model():
+    """尝试加载千问 Embedding 模型"""
+    global _embedding_model, _embedding_model_type
+    try:
+        from langchain_community.embeddings import DashScopeEmbeddings
+
+        logger.info("尝试加载千问模型")
+        _embedding_model = DashScopeEmbeddings(model="text-embedding-v2")
+        _embedding_model_type = "qwen"
+        logger.info("✅ 千问模型加载成功")
+        return True
+    except Exception as e:
+        logger.warning(f"❌ 千问模型加载失败: {str(e)}")
+        return False
+
+
+def _get_embedding_model():
+    """获取 Embedding 模型（优先本地，失败则用千问）"""
+    global _embedding_model, _embedding_model_type
+    if _embedding_model is not None:
+        return _embedding_model, _embedding_model_type
+
+    logger.info("开始初始化 Embedding 模型...")
+
+    if _try_load_local_model():
+        logger.info(f"当前使用模型: {_embedding_model_type}")
+        return _embedding_model, _embedding_model_type
+
+    if _try_load_qwen_model():
+        logger.info(f"当前使用模型: {_embedding_model_type}")
+        return _embedding_model, _embedding_model_type
+
+    raise RuntimeError("无法加载任何 Embedding 模型，请检查本地模型或千问 API 配置")
+
+
+def _embed_query(query: str):
+    """使用与存储时相同的模型生成查询向量"""
+    model, model_type = _get_embedding_model()
+    logger.info(f"使用模型类型: {model_type} 生成查询向量")
+    
+    if model_type == "local_bge":
+        embedding = model.encode(
+            query,
+            normalize_embeddings=True,
+            convert_to_numpy=True
+        )
+        return embedding.tolist()
+    elif model_type == "qwen":
+        embeddings = model.embed_query(query)
+        return embeddings
+    else:
+        raise ValueError(f"未知的模型类型: {model_type}")
 
 _KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
@@ -211,9 +301,13 @@ def retrieve_knowledge_sources(
 
     chroma = get_chroma_client()
     sources: list[SourceItem] = []
+    
+    # 生成查询向量
+    query_embedding = _embed_query(query)
+    
     for kb in knowledge_bases:
         collection = chroma.get_or_create_collection(name=kb.chroma_collection_name)
-        rows: dict[str, Any] = collection.query(query_texts=[query], n_results=top_k)
+        rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
 
         documents = rows.get("documents", [[]])[0]
         distances = rows.get("distances", [[]])[0]

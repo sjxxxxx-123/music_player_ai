@@ -231,8 +231,7 @@ def _load_document_text(file_path: str) -> str | None:
         return None
 
     try:
-        data = path.read_bytes()
-        text = parse_document(path.name, data).strip()
+        text = parse_document(str(path), path.name).strip()
     except Exception:
         return None
 
@@ -393,7 +392,8 @@ def ingest_text_document(
     if existing is not None:
         return existing
 
-    file_name = source_filename or f"{re.sub(r'[^\w.\-]', '_', title)[:48] or 'conversation'}.md"
+    clean_title = re.sub(r'[^\w.\-]', '_', title)[:48] or 'conversation'
+    file_name = source_filename or f"{clean_title}.md"
     saved_path = _save_file(kb_id, file_name, normalized.encode("utf-8"))
 
     doc = Document(
