@@ -90,6 +90,7 @@ def _stream_openai_chunks(
     tool_calls: list[dict],
     conversation_kb_id: int | None,
     conversation_kb_ingested: bool | None,
+    new_conversation_started: bool = False,
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -132,6 +133,7 @@ def _stream_openai_chunks(
         "sources": sources,
         "conversation_kb_id": conversation_kb_id,
         "conversation_kb_ingested": conversation_kb_ingested,
+        "new_conversation_started": new_conversation_started,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
     yield "data: [DONE]\\n\\n"
@@ -166,6 +168,7 @@ def chat_completions(
             tool_calls=result.get("tool_calls", []),
             conversation_kb_id=result.get("conversation_kb_id"),
             conversation_kb_ingested=result.get("conversation_kb_ingested"),
+            new_conversation_started=result.get("new_conversation_started", False),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
 
@@ -194,6 +197,7 @@ def chat_completions(
         top_similarity_score=result.get("top_similarity_score"),
         conversation_kb_id=result.get("conversation_kb_id"),
         conversation_kb_ingested=result.get("conversation_kb_ingested"),
+        new_conversation_started=result.get("new_conversation_started", False),
     )
 
 

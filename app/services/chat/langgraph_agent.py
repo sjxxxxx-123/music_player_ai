@@ -26,6 +26,7 @@ from app.services.composition_service import (
     extract_demo_signals_from_text,
     get_popular_progressions,
     is_composition_request,
+    is_lyric_request,
     suggest_progressions_from_analysis,
 )
 
@@ -61,6 +62,7 @@ class AgentState(TypedDict):
     enable_followup_guidance: bool
     request_tools: list[dict] | None
     tool_choice: str | dict | None
+    creator_mode: str | None
 
     intent: Intent
     recognized_intent: str
@@ -402,6 +404,16 @@ def _build_composition_chat_answer(question: str, sources: list[SourceItem]) -> 
     return markdown, has_demo
 
 
+def _should_route_to_composition(*, question: str, creator_mode: str | None) -> bool:
+    if creator_mode == "lyric":
+        return False
+    if creator_mode == "compose":
+        return True
+    if is_lyric_request(question):
+        return False
+    return is_composition_request(question)
+
+
 def _build_followups(
     question: str,
     sources: list[SourceItem],
@@ -627,12 +639,19 @@ def _llm_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, di
 
 
 def _intent_node(state: AgentState) -> AgentState:
+    creator_mode = state.get("creator_mode")
     result = intent_recognizer.recognize(
         question=state["corrected_question"],
         has_kb=bool(state["knowledge_bases"]),
         has_dataset=state["dataset_ref"] is not None,
     )
     resolved_intent = result.intent
+
+    # Creator 模式优先级：作词强制走通用生成，作曲优先走知识/工具。
+    if creator_mode == "lyric":
+        resolved_intent = "general_chat"
+    elif creator_mode == "compose" and resolved_intent == "general_chat":
+        resolved_intent = "knowledge_query" if state["knowledge_bases"] else "general_chat"
 
     # If client explicitly provides tools, bias to tool_use for deterministic
     # OpenAI-style tool calling semantics.
@@ -677,6 +696,7 @@ def _intent_node(state: AgentState) -> AgentState:
 
 def _knowledge_node(state: AgentState) -> AgentState:
     question = state["corrected_question"]
+    creator_mode = state.get("creator_mode")
     state["tool_calls"] = []
 
     if _is_kb_inventory_question(question):
@@ -709,7 +729,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["rewritten_query"] = rewritten
 
     if not state["knowledge_bases"]:
-        if is_composition_request(question):
+        if _should_route_to_composition(question=question, creator_mode=creator_mode):
             composition_answer, _ = _build_composition_chat_answer(question, [])
             state["tool_calls"] = []
             state["citations"] = []
@@ -795,7 +815,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["top_similarity_score"] = max((item.score for item in sources), default=None)
     state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
 
-    if is_composition_request(question):
+    if _should_route_to_composition(question=question, creator_mode=creator_mode):
         composition_answer, has_demo = _build_composition_chat_answer(question, sources)
         citations, sources_block = _build_citations(sources)
         state["citations"] = citations
@@ -1254,8 +1274,49 @@ def _system_help_node(state: AgentState) -> AgentState:
 def _general_node(state: AgentState) -> AgentState:
     state["tool_calls"] = []
     user_prompt = state["original_question"] or state["corrected_question"]
+    creator_mode = state.get("creator_mode")
 
-    if is_composition_request(user_prompt):
+    if creator_mode == "lyric":
+        prompt = [
+            {
+                "role": "system",
+                "content": "你是作词助手。请优先产出歌词内容与结构建议，避免输出和弦/编曲建议，使用 Markdown。",
+            }
+        ]
+
+        for item in state["history"][-12:]:
+            prompt.append({"role": item.role, "content": item.content})
+        prompt.append({"role": "user", "content": user_prompt})
+
+        try:
+            answer = llm_gateway.generate(
+                prompt,
+                model=state["model"],
+                temperature=state["temperature"],
+                timeout_seconds=state["answer_generation_timeout_seconds"],
+            )
+        except OperationTimeoutError:
+            answer = "当前作词生成超时，请稍后重试。"
+
+        state["citations"] = []
+        state["sources"] = []
+        state["top_similarity_score"] = None
+        state["searched_knowledge_base_ids"] = []
+        state["answer_markdown"] = _build_markdown_with_followups(
+            f"## 作词建议\n{answer}",
+            (
+                [
+                    "要不要我再给你一个更口语化版本？",
+                    "要不要我按主歌-预副歌-副歌重排歌词结构？",
+                    "是否需要押韵字表和替换词建议？",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
+
+    if _should_route_to_composition(question=user_prompt, creator_mode=creator_mode):
         answer, _ = _build_composition_chat_answer(user_prompt, [])
         state["citations"] = []
         state["sources"] = []

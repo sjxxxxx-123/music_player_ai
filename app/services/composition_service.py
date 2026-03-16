@@ -498,6 +498,11 @@ _COMPOSITION_KEYWORDS = {
     "bass", "贝斯", "鼓型", "鼓组", "drop", "hook", "旋律动机", "配器", "arrangement",
 }
 
+_LYRIC_KEYWORDS = {
+    "作词", "歌词", "写词", "填词", "押韵", "韵脚", "hook词", "副歌词", "主歌词",
+    "歌词改写", "歌词续写", "歌词风格", "文案歌词", "中文词", "英文词",
+}
+
 _STYLE_KEYWORDS = {
     "pop": ["pop", "流行", "华语流行", "流行乐"],
     "ballad": ["ballad", "抒情", "慢歌", "情歌"],
@@ -567,6 +572,13 @@ def is_composition_request(question: str) -> bool:
     if not lowered.strip():
         return False
     return any(keyword in lowered for keyword in _COMPOSITION_KEYWORDS)
+
+
+def is_lyric_request(question: str) -> bool:
+    lowered = (question or "").lower()
+    if not lowered.strip():
+        return False
+    return any(keyword in lowered for keyword in _LYRIC_KEYWORDS)
 
 
 def extract_composition_preferences(question: str) -> dict[str, Any]:

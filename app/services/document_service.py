@@ -1,16 +1,16 @@
 """文档上传、解析、分块与向量化服务。
 
-支持格式：PDF / DOCX / TXT / MD
+支持格式：PDF / DOC / DOCX / CSV / XLSX / TXT / MD / MID / MIDI / MusicXML / MXL / XML / ABC
 向量写入 Chroma，Document 记录写入关系数据库。
 """
 from __future__ import annotations
 
 import hashlib
-import logging
-import os
+import io
 import re
 import uuid
 from datetime import datetime, timezone
+from sqlalchemy import or_
 from pathlib import Path
 from typing import Any
 
@@ -110,7 +110,7 @@ def _get_embedding_model():
 # 上传文件落盘目录
 _UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 
-# 每个分块的目标字符数（按照新的配置）
+# 每个分块的目标字符数（中文约 300~500 字/块）
 _CHUNK_SIZE = 500
 _CHUNK_OVERLAP = 50
 
@@ -437,6 +437,9 @@ async def upload_document(
     db: Session,
     kb_id: int,
     file: UploadFile,
+    *,
+    chunk_size: int = _CHUNK_SIZE,
+    chunk_overlap: int = _CHUNK_OVERLAP,
 ) -> Document:
     """上传单个文档：校验 → 落盘 → 解析 → 分块 → 写向量 → 写 DB。
 
@@ -444,6 +447,8 @@ async def upload_document(
         db: 数据库 session。
         kb_id: 目标知识库 ID。
         file: FastAPI UploadFile 对象（已通过路由层权限校验）。
+        chunk_size: 每个分块的目标字符数，默认 800。
+        chunk_overlap: 相邻分块的重叠字符数，默认 100。
 
     Returns:
         已持久化的 Document ORM 对象。

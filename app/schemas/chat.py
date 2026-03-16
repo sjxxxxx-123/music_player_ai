@@ -145,6 +145,10 @@ class ChatCompletionResponse(BaseModel):
     top_similarity_score: float | None = None
     conversation_kb_id: int | None = None
     conversation_kb_ingested: bool | None = None
+    new_conversation_started: bool = Field(
+        default=False,
+        description="作词/作曲模式切换时自动发起了新对话，前端应以 conversation_id 更新本地会话状态",
+    )
 
 
 class ConversationTurn(BaseModel):
