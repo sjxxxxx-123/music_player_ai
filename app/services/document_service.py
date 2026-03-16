@@ -362,7 +362,8 @@ def ingest_text_document(
     if existing is not None:
         return existing
 
-    file_name = source_filename or f"{re.sub(r'[^\w.\-]', '_', title)[:48] or 'conversation'}.md"
+    safe_title = re.sub(r"[^\w.-]", "_", title)[:48] or "conversation"
+    file_name = source_filename or f"{safe_title}.md"
     saved_path = _save_file(kb_id, file_name, normalized.encode("utf-8"))
 
     doc = Document(
