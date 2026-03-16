@@ -24,3 +24,4 @@ class ChatCompletionProxyRequest(BaseModel):
     enable_question_rewrite: bool = True
     enable_llm_enhancement: bool = True
     enable_followup_guidance: bool = True
+    enable_conversation_kb: bool = False

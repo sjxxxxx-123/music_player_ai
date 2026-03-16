@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import time
+from pathlib import Path
 from collections.abc import Generator
 from uuid import uuid4
 
@@ -35,6 +38,9 @@ from app.schemas.chat import (
     ConversationFeedbackRequest,
     ConversationFeedbackResponse,
 )
+from app.schemas.composition import CompositionDemoAnalysisResponse, CompositionProgressionItem, CompositionProgressionResponse
+from app.schemas.knowledge_base import DocumentRead
+from app.services.document_service import ingest_text_document, upload_document
 from app.services.chat import (
     clear_conversation_context,
     get_conversation_config,
@@ -46,9 +52,20 @@ from app.services.chat import (
     update_conversation_config,
 )
 from app.services.chat.dialogue_rules import dialogue_rule_engine
-from app.services.asr import ASRServiceError, transcribe_audio
+from app.services.knowledge_base_service import ensure_conversation_knowledge_base
+from app.services.composition_service import (
+    analyze_audio_demo_fallback,
+    analyze_symbolic_demo,
+    extract_demo_signals_from_text,
+    get_popular_progressions,
+    is_supported_symbolic_file,
+    suggest_progressions_from_analysis,
+)
+from app.services.asr import ASRServiceError, analyze_reference_audio, transcribe_audio
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+_SUPPORTED_AUDIO_EXTENSIONS = {"wav", "mp3", "m4a", "webm", "ogg", "flac"}
 
 
 def _chunk_text(content: str, chunk_size: int) -> list[str]:
@@ -71,6 +88,8 @@ def _stream_openai_chunks(
     searched_knowledge_base_ids: list[int],
     citations: list[dict],
     tool_calls: list[dict],
+    conversation_kb_id: int | None,
+    conversation_kb_ingested: bool | None,
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -111,6 +130,8 @@ def _stream_openai_chunks(
         "searched_knowledge_base_ids": searched_knowledge_base_ids,
         "citations": citations,
         "sources": sources,
+        "conversation_kb_id": conversation_kb_id,
+        "conversation_kb_ingested": conversation_kb_ingested,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
     yield "data: [DONE]\\n\\n"
@@ -143,6 +164,8 @@ def chat_completions(
             searched_knowledge_base_ids=result.get("searched_knowledge_base_ids", []),
             citations=result.get("citations", []),
             tool_calls=result.get("tool_calls", []),
+            conversation_kb_id=result.get("conversation_kb_id"),
+            conversation_kb_ingested=result.get("conversation_kb_ingested"),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
 
@@ -169,6 +192,8 @@ def chat_completions(
         citations=result.get("citations", []),
         sources=result["sources"],
         top_similarity_score=result.get("top_similarity_score"),
+        conversation_kb_id=result.get("conversation_kb_id"),
+        conversation_kb_ingested=result.get("conversation_kb_ingested"),
     )
 
 
@@ -178,6 +203,170 @@ def chat_history(
     current_user: User = Depends(get_current_user),
 ) -> ConversationHistoryResponse:
     return get_conversation_history(user_id=current_user.id, conversation_id=conversation_id)
+
+
+@router.post(
+    "/conversations/{conversation_id}/knowledge-base/documents",
+    response_model=DocumentRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_document_to_conversation_kb(
+    conversation_id: str,
+    file: UploadFile = File(..., description="待上传文件（pdf/doc/docx/csv/xlsx/txt/md/mid/midi/musicxml/mxl/xml/abc）"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentRead:
+    """上传文件到会话专属知识库。"""
+    try:
+        kb = ensure_conversation_knowledge_base(
+            db,
+            owner=current_user,
+            conversation_id=conversation_id,
+        )
+        doc = await upload_document(db=db, kb_id=kb.id, file=file)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return DocumentRead.model_validate(doc)
+
+
+@router.post(
+    "/conversations/{conversation_id}/composition-demo",
+    response_model=CompositionDemoAnalysisResponse,
+)
+async def analyze_composition_demo(
+    conversation_id: str,
+    file: UploadFile = File(..., description="demo 文件（mid/midi/musicxml/mxl/xml/abc/wav/mp3/m4a/webm/ogg/flac）"),
+    ingest_to_kb: bool = Form(default=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> CompositionDemoAnalysisResponse:
+    filename = file.filename or "demo"
+    ext = Path(filename).suffix.lower().lstrip(".")
+    file_bytes = await file.read()
+    is_symbolic = is_supported_symbolic_file(filename)
+    is_audio = ext in _SUPPORTED_AUDIO_EXTENSIONS
+
+    if not is_symbolic and not is_audio:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅支持 mid/midi/musicxml/mxl/xml/abc/wav/mp3/m4a/webm/ogg/flac。",
+        )
+
+    if is_symbolic:
+        try:
+            analysis = analyze_symbolic_demo(filename, file_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except ImportError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+    else:
+        try:
+            audio_result = await analyze_reference_audio(
+                filename=filename,
+                file_bytes=file_bytes,
+                content_type=file.content_type,
+            )
+            parsed = extract_demo_signals_from_text(audio_result.get("analysis_markdown") or "")
+            analysis = {
+                "filename": filename,
+                "format": ext or "audio",
+                "key_signature": parsed.get("key_signature"),
+                "mode": parsed.get("mode"),
+                "time_signature": parsed.get("time_signature"),
+                "tempo_bpm": parsed.get("tempo_bpm"),
+                "measure_count": None,
+                "note_count": 0,
+                "pitch_range": None,
+                "top_pitches": [],
+                "top_intervals": parsed.get("top_intervals") or [],
+                "primary_chords": parsed.get("primary_chords") or [],
+                "roman_numerals": [],
+                "instruments": [],
+                "analysis_markdown": audio_result.get("analysis_markdown") or "## Demo 分析概览\n- 音频分析结果为空",
+            }
+        except ASRServiceError as exc:
+            if exc.status_code in {401, 403, 404, 429, 502, 504}:
+                analysis = analyze_audio_demo_fallback(
+                    filename,
+                    file_bytes,
+                    reason=exc.message,
+                )
+            else:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    conversation_kb_id: int | None = None
+    conversation_kb_ingested = False
+    document_id: int | None = None
+
+    if ingest_to_kb:
+        try:
+            kb = ensure_conversation_knowledge_base(
+                db,
+                owner=current_user,
+                conversation_id=conversation_id,
+            )
+            if is_symbolic:
+                upload = UploadFile(
+                    file=io.BytesIO(file_bytes),
+                    filename=filename,
+                    headers=file.headers,
+                )
+                document = await upload_document(db=db, kb_id=kb.id, file=upload)
+            else:
+                digest = hashlib.sha256(file_bytes).hexdigest()[:12]
+                stem = Path(filename).stem or "audio_demo"
+                text_doc = ingest_text_document(
+                    db=db,
+                    kb_id=kb.id,
+                    title=f"{stem}_analysis",
+                    text=analysis.get("analysis_markdown") or "",
+                    source_filename=f"{stem}_analysis.md",
+                    document_type="composition_audio_analysis",
+                    extra_metadata={
+                        "source": "composition_audio",
+                        "conversation_id": conversation_id,
+                        "origin_filename": filename,
+                        "origin_extension": ext,
+                    },
+                    dedupe_key=f"{conversation_id}:{filename}:{digest}",
+                )
+                document = text_doc
+            conversation_kb_id = kb.id
+            conversation_kb_ingested = document.status == "indexed"
+            document_id = document.id
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    suggested_progressions = [
+        CompositionProgressionItem.model_validate(item)
+        for item in suggest_progressions_from_analysis(analysis)
+    ]
+
+    return CompositionDemoAnalysisResponse(
+        conversation_id=conversation_id,
+        suggested_progressions=suggested_progressions,
+        conversation_kb_id=conversation_kb_id,
+        conversation_kb_ingested=conversation_kb_ingested,
+        document_id=document_id,
+        **analysis,
+    )
+
+
+@router.get("/composition/popular-progressions", response_model=CompositionProgressionResponse)
+def list_popular_progressions(
+    style: str | None = None,
+    mood: str | None = None,
+    section: str | None = None,
+    limit: int = 10,
+    current_user: User = Depends(get_current_user),
+) -> CompositionProgressionResponse:
+    _ = current_user
+    items = [
+        CompositionProgressionItem.model_validate(item)
+        for item in get_popular_progressions(style=style, mood=mood, section=section, limit=limit)
+    ]
+    return CompositionProgressionResponse(items=items)
 
 
 @router.post("/conversations/{conversation_id}/clear")
@@ -316,6 +505,7 @@ def quick_ask(
             enable_question_rewrite=payload.enable_question_rewrite,
             enable_llm_enhancement=payload.enable_llm_enhancement,
             enable_followup_guidance=payload.enable_followup_guidance,
+            enable_conversation_kb=payload.enable_conversation_kb,
         ),
     )
 
@@ -343,6 +533,8 @@ def quick_ask(
         citations=completion.get("citations", []),
         sources=completion["sources"],
         top_similarity_score=completion.get("top_similarity_score"),
+        conversation_kb_id=completion.get("conversation_kb_id"),
+        conversation_kb_ingested=completion.get("conversation_kb_ingested"),
     )
 
 

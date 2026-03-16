@@ -108,7 +108,12 @@ class ASRSettings(BaseModel):
 
 class UploadSettings(BaseModel):
     max_file_size_mb: int = Field(default=20, ge=1)
-    allowed_extensions: list[str] = Field(default_factory=lambda: ["pdf", "txt", "md", "docx"])
+    allowed_extensions: list[str] = Field(
+        default_factory=lambda: [
+            "pdf", "doc", "docx", "csv", "xlsx", "xslx", "txt", "md",
+            "mid", "midi", "musicxml", "mxl", "xml", "abc",
+        ]
+    )
 
 
 class CORSSettings(BaseModel):

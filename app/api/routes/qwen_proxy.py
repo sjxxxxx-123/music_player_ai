@@ -55,6 +55,8 @@ def _stream_chat_result(
     tool_calls: list[dict],
     route: str,
     conversation_id: str,
+    conversation_kb_id: int | None,
+    conversation_kb_ingested: bool | None,
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -89,6 +91,8 @@ def _stream_chat_result(
         ],
         "route": route,
         "conversation_id": conversation_id,
+        "conversation_kb_id": conversation_kb_id,
+        "conversation_kb_ingested": conversation_kb_ingested,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
     yield "data: [DONE]\\n\\n"
@@ -182,6 +186,7 @@ async def proxy_chat_completions(
             enable_question_rewrite=payload.enable_question_rewrite,
             enable_llm_enhancement=payload.enable_llm_enhancement,
             enable_followup_guidance=payload.enable_followup_guidance,
+            enable_conversation_kb=payload.enable_conversation_kb,
         )
         result = handle_chat_completion(db=db, payload=chat_payload, user_id=current_user.id)
 
@@ -199,6 +204,8 @@ async def proxy_chat_completions(
                 tool_calls=tool_calls,
                 route=result["route"],
                 conversation_id=result["conversation_id"],
+                conversation_kb_id=result.get("conversation_kb_id"),
+                conversation_kb_ingested=result.get("conversation_kb_ingested"),
             )
             return StreamingResponse(stream_gen, media_type="text/event-stream")
 
@@ -228,6 +235,8 @@ async def proxy_chat_completions(
                 "citations": result.get("citations", []),
                 "sources": result.get("sources", []),
                 "top_similarity_score": result.get("top_similarity_score"),
+                "conversation_kb_id": result.get("conversation_kb_id"),
+                "conversation_kb_ingested": result.get("conversation_kb_ingested"),
             }
         )
 

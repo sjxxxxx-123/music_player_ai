@@ -6,9 +6,11 @@ from uuid import uuid4
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, StateGraph
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.schemas.chat import ChatMessage, CitationItem, RetrievalFilter, SourceItem
 from app.services.chat.intent_recognizer import intent_recognizer
@@ -18,6 +20,14 @@ from app.services.chat.query_optimizer import rewrite_query
 from app.services.chat.retriever import retrieve_knowledge_sources
 from app.services.chat.runtime_controls import OperationTimeoutError, run_with_timeout
 from app.services.chat.tool_registry import ToolExecutionError, parse_tool_arguments, tool_registry
+from app.services.composition_service import (
+    build_composition_guidance_markdown,
+    extract_composition_preferences,
+    extract_demo_signals_from_text,
+    get_popular_progressions,
+    is_composition_request,
+    suggest_progressions_from_analysis,
+)
 
 Intent = Literal[
     "knowledge_query",
@@ -241,6 +251,155 @@ def _build_rule_spliced_answer(question: str, sources: list[SourceItem]) -> str:
     lines.append("")
     lines.append(f"以上内容围绕问题“{question}”进行组织，可继续追问更细节的事实。")
     return "\n".join(lines)
+
+
+def _is_kb_inventory_question(question: str) -> bool:
+    text = question.strip().lower()
+    if not text:
+        return False
+
+    keywords = [
+        "知识库里有什么",
+        "知识库有什么",
+        "库里有什么",
+        "有哪些文档",
+        "包含什么",
+        "内容有哪些",
+        "有什么资料",
+    ]
+    return any(item in text for item in keywords)
+
+
+def _build_kb_inventory_answer(db: Session, knowledge_bases: list[KnowledgeBase]) -> str:
+    if not knowledge_bases:
+        return "## 回答\n当前没有可检索的知识库，请先上传文档。"
+
+    lines: list[str] = ["## 知识库概览"]
+    total_docs = 0
+    for kb in knowledge_bases:
+        docs = list(
+            db.scalars(
+                select(Document)
+                .where(Document.knowledge_base_id == kb.id)
+                .order_by(Document.created_at.desc(), Document.id.desc())
+            ).all()
+        )
+        total_docs += len(docs)
+
+        lines.append(f"- 知识库：{kb.name}（ID: {kb.id}），文档数：{len(docs)}")
+        if not docs:
+            continue
+
+        lines.append("  最近文档：")
+        for doc in docs[:8]:
+            lines.append(f"  - {doc.title}（{doc.status}）")
+
+    lines.insert(1, f"- 已选知识库数量：{len(knowledge_bases)}")
+    lines.insert(2, f"- 文档总数：{total_docs}")
+    return "\n".join(lines)
+
+
+def _merge_progression_candidates(
+    preferred: list[dict],
+    fallback: list[dict],
+    *,
+    limit: int,
+) -> list[dict]:
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for item in preferred + fallback:
+        name = str(item.get("name") or "").strip().lower()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        rows.append(item)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _collect_demo_signals_from_sources(sources: list[SourceItem]) -> dict:
+    merged: dict[str, object] = {
+        "key_signature": None,
+        "mode": None,
+        "time_signature": None,
+        "tempo_bpm": None,
+        "primary_chords": [],
+        "top_intervals": [],
+    }
+
+    for source in sources:
+        signal = extract_demo_signals_from_text(source.content)
+        if signal.get("key_signature") and not merged["key_signature"]:
+            merged["key_signature"] = signal["key_signature"]
+        if signal.get("mode") and not merged["mode"]:
+            merged["mode"] = signal["mode"]
+        if signal.get("time_signature") and not merged["time_signature"]:
+            merged["time_signature"] = signal["time_signature"]
+        if signal.get("tempo_bpm") and merged["tempo_bpm"] is None:
+            merged["tempo_bpm"] = signal["tempo_bpm"]
+
+        for key in ["primary_chords", "top_intervals"]:
+            existing = list(merged.get(key) or [])
+            for item in signal.get(key) or []:
+                if item not in existing:
+                    existing.append(item)
+            merged[key] = existing[:8]
+
+    return merged
+
+
+def _build_composition_chat_answer(question: str, sources: list[SourceItem]) -> tuple[str, bool]:
+    preferences = extract_composition_preferences(question)
+    limit = int(preferences.get("limit") or 3)
+    base_rows = get_popular_progressions(
+        style=preferences.get("style"),
+        mood=preferences.get("mood"),
+        section=preferences.get("section"),
+        limit=max(limit, 6),
+    )
+
+    demo_signals = _collect_demo_signals_from_sources(sources)
+    has_demo = bool(
+        demo_signals.get("key_signature")
+        or demo_signals.get("tempo_bpm") is not None
+        or demo_signals.get("primary_chords")
+        or demo_signals.get("top_intervals")
+    )
+
+    preferred_rows: list[dict] = []
+    if has_demo:
+        demo_analysis = {
+            "mode": demo_signals.get("mode"),
+            "tempo_bpm": demo_signals.get("tempo_bpm"),
+            "primary_chords": demo_signals.get("primary_chords"),
+            "time_signature": demo_signals.get("time_signature"),
+        }
+        preferred_rows = suggest_progressions_from_analysis(
+            demo_analysis,
+            limit=max(limit + 2, 4),
+        )
+
+        style = preferences.get("style")
+        mood = preferences.get("mood")
+        section = preferences.get("section")
+        if style:
+            preferred_rows = [item for item in preferred_rows if item.get("style") == style]
+        if mood:
+            preferred_rows = [item for item in preferred_rows if mood in str(item.get("mood") or "")]
+        if section:
+            preferred_rows = [item for item in preferred_rows if item.get("section") == section]
+
+    picked_rows = _merge_progression_candidates(preferred_rows, base_rows, limit=limit)
+    markdown = build_composition_guidance_markdown(
+        question=question,
+        progressions=picked_rows,
+        demo_signals=demo_signals,
+        style=preferences.get("style"),
+        mood=preferences.get("mood"),
+        section=preferences.get("section"),
+    )
+    return markdown, has_demo
 
 
 def _build_followups(
@@ -516,6 +675,27 @@ def _intent_node(state: AgentState) -> AgentState:
 def _knowledge_node(state: AgentState) -> AgentState:
     question = state["corrected_question"]
     state["tool_calls"] = []
+
+    if _is_kb_inventory_question(question):
+        state["citations"] = []
+        state["sources"] = []
+        state["top_similarity_score"] = None
+        state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
+        summary = _build_kb_inventory_answer(state["db"], state["knowledge_bases"])
+        state["answer_markdown"] = _build_markdown_with_followups(
+            summary,
+            (
+                [
+                    "我可以按某个文档继续问答吗？",
+                    "需要我只在上传文档中检索（排除会话沉淀）吗？",
+                    "要不要列出每个文档的预览入口？",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
+
     retrieval_query = state["user_question"]
     rewritten = rewrite_query(
         question=retrieval_query,
@@ -526,6 +706,27 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["rewritten_query"] = rewritten
 
     if not state["knowledge_bases"]:
+        if is_composition_request(question):
+            composition_answer, _ = _build_composition_chat_answer(question, [])
+            state["tool_calls"] = []
+            state["citations"] = []
+            state["sources"] = []
+            state["top_similarity_score"] = None
+            state["searched_knowledge_base_ids"] = []
+            state["answer_markdown"] = _build_markdown_with_followups(
+                composition_answer,
+                (
+                    [
+                        "要不要我再给你 2 套偏抒情的副歌方案？",
+                        "你希望我按男声还是女声音域给旋律建议？",
+                        "需要我把 8 小节扩写成主歌-预副歌-副歌结构吗？",
+                    ]
+                    if state["enable_followup_guidance"]
+                    else []
+                ),
+            )
+            return state
+
         state["tool_calls"] = []
         state["citations"] = []
         state["sources"] = []
@@ -554,6 +755,21 @@ def _knowledge_node(state: AgentState) -> AgentState:
             timeout_seconds=state["retrieval_timeout_seconds"],
             message="知识检索超时，请稍后重试或缩小检索范围。",
         )
+
+        # 兜底：若高阈值导致结果被全部过滤，自动降阈值重试一次，减少误判“无结果”。
+        if not sources and state["score_threshold"] > 0:
+            sources = run_with_timeout(
+                lambda: retrieve_knowledge_sources(
+                    db=state["db"],
+                    query=rewritten,
+                    knowledge_bases=state["knowledge_bases"],
+                    top_k=state["top_k"],
+                    score_threshold=0.0,
+                    retrieval_filter=state["retrieval_filter"],
+                ),
+                timeout_seconds=state["retrieval_timeout_seconds"],
+                message="知识检索超时，请稍后重试或缩小检索范围。",
+            )
     except OperationTimeoutError:
         state["tool_calls"] = []
         state["citations"] = []
@@ -575,6 +791,29 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["sources"] = sources
     state["top_similarity_score"] = max((item.score for item in sources), default=None)
     state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
+
+    if is_composition_request(question):
+        composition_answer, has_demo = _build_composition_chat_answer(question, sources)
+        citations, sources_block = _build_citations(sources)
+        state["citations"] = citations
+
+        source_section = ""
+        if sources_block:
+            source_section = "\n\n## 参考来源\n" + "\n".join(sources_block)
+
+        followups = [
+            "需要我按你选定的一套和弦继续写 8 小节旋律动机吗？",
+            "要不要我给这套和弦做主歌/副歌的鼓组变化版本？",
+            "你希望编曲更偏流行、R&B 还是电子？我可以再细化一版。",
+        ]
+        if has_demo:
+            followups[0] = "要不要我基于你这个 demo 的动机继续扩成主歌+副歌？"
+
+        state["answer_markdown"] = _build_markdown_with_followups(
+            composition_answer + source_section,
+            followups if state["enable_followup_guidance"] else [],
+        )
+        return state
 
     if not sources:
         state["tool_calls"] = []
@@ -1002,6 +1241,28 @@ def _system_help_node(state: AgentState) -> AgentState:
 
 def _general_node(state: AgentState) -> AgentState:
     state["tool_calls"] = []
+    user_prompt = state["original_question"] or state["corrected_question"]
+
+    if is_composition_request(user_prompt):
+        answer, _ = _build_composition_chat_answer(user_prompt, [])
+        state["citations"] = []
+        state["sources"] = []
+        state["top_similarity_score"] = None
+        state["searched_knowledge_base_ids"] = []
+        state["answer_markdown"] = _build_markdown_with_followups(
+            answer,
+            (
+                [
+                    "要不要我再给你 2 套更偏大调明亮的副歌和弦？",
+                    "你想把这套方案拓展成完整段落结构吗？",
+                    "需要我继续给出旋律节奏型和歌词句式建议吗？",
+                ]
+                if state["enable_followup_guidance"]
+                else []
+            ),
+        )
+        return state
+
     prompt = [
         {
             "role": "system",
@@ -1011,7 +1272,7 @@ def _general_node(state: AgentState) -> AgentState:
 
     for item in state["history"][-12:]:
         prompt.append({"role": item.role, "content": item.content})
-    prompt.append({"role": "user", "content": state["corrected_question"]})
+    prompt.append({"role": "user", "content": user_prompt})
 
     try:
         answer = llm_gateway.generate(

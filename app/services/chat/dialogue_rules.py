@@ -223,7 +223,7 @@ class DialogueRuleEngine:
                 return True
         return False
 
-    def process_input(self, question: str) -> InputDecision:
+    def process_input(self, question: str, *, enable_keyword_rules: bool = True) -> InputDecision:
         filtered_question, _ = self.filter_text(question)
 
         if self._should_refuse(filtered_question):
@@ -234,7 +234,7 @@ class DialogueRuleEngine:
                 answer_markdown=f"## 回复\n{refusal['message']}",
             )
 
-        rule = self._match_rule(filtered_question)
+        rule = self._match_rule(filtered_question) if enable_keyword_rules else None
         if rule is not None:
             return InputDecision(
                 filtered_question=filtered_question,
