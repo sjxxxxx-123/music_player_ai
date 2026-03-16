@@ -161,17 +161,6 @@ class ConversationTurn(BaseModel):
     created_at: int
 
 
-class ConversationHistoryResponse(BaseModel):
-    conversation_id: str
-    max_rounds: int
-    settings: ConversationContextConfigResponse | None = None
-    turns: list[ConversationTurn] = Field(default_factory=list)
-
-
-class ConversationRollbackRequest(BaseModel):
-    turn_id: str
-
-
 class ConversationContextConfigRequest(BaseModel):
     max_rounds: int | None = Field(default=None, ge=1, le=100)
     max_context_tokens: int | None = Field(default=None, ge=128, le=50000)
@@ -191,6 +180,17 @@ class ConversationContextConfigResponse(BaseModel):
     retrieval_timeout_seconds: int
     answer_generation_timeout_seconds: int
     max_answer_chars: int
+
+
+class ConversationHistoryResponse(BaseModel):
+    conversation_id: str
+    max_rounds: int
+    settings: ConversationContextConfigResponse | None = None
+    turns: list[ConversationTurn] = Field(default_factory=list)
+
+
+class ConversationRollbackRequest(BaseModel):
+    turn_id: str
 
 
 class QuickQuestionItem(BaseModel):

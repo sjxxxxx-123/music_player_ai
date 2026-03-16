@@ -448,7 +448,7 @@ def _build_followups(
                 temperature=min(temperature, 0.4),
                 timeout_seconds=timeout_seconds,
             ).strip()
-        except OperationTimeoutError:
+        except Exception:
             generated = ""
         if generated and not generated.startswith("当前未配置外部 LLM"):
             parsed: list[str] = []
@@ -613,8 +613,11 @@ def _llm_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, di
             ),
         },
     ]
-    raw = llm_gateway.generate(prompt, model=settings.chat.tool_call_model, temperature=0).strip()
-    if not raw or raw.startswith("当前未配置外部 LLM"):
+    try:
+        raw = llm_gateway.generate(prompt, model=settings.chat.tool_call_model, temperature=0).strip()
+        if not raw or raw.startswith("当前未配置外部 LLM"):
+            return None, {}
+    except Exception:
         return None, {}
 
     try:
@@ -861,6 +864,7 @@ def _knowledge_node(state: AgentState) -> AgentState:
     answer = ""
     use_llm_enhancement = state["enable_llm_enhancement"] and llm_gateway.enabled
     answer_timed_out = False
+    timeout_error = None
     if use_llm_enhancement:
         answer_prompt = [
             {
@@ -886,8 +890,13 @@ def _knowledge_node(state: AgentState) -> AgentState:
                 temperature=state["temperature"],
                 timeout_seconds=state["answer_generation_timeout_seconds"],
             )
-        except OperationTimeoutError:
+        except OperationTimeoutError as e:
             answer_timed_out = True
+            timeout_error = str(e)
+            answer = ""
+        except Exception as e:
+            answer_timed_out = True
+            timeout_error = str(e)
             answer = ""
         if answer.startswith("当前未配置外部 LLM"):
             use_llm_enhancement = False
@@ -895,7 +904,10 @@ def _knowledge_node(state: AgentState) -> AgentState:
     if not use_llm_enhancement:
         answer = _build_rule_spliced_answer(question=question, sources=sources)
     elif answer_timed_out:
-        answer = "提示：答案生成超时，以下返回基于检索结果的快速摘要。\n\n" + _build_rule_spliced_answer(
+        timeout_msg = f"提示：答案生成超时（超时时间: {state['answer_generation_timeout_seconds']} 秒），以下返回基于检索结果的快速摘要。"
+        if timeout_error:
+            timeout_msg += f" 错误详情: {timeout_error}"
+        answer = timeout_msg + "\n\n" + _build_rule_spliced_answer(
             question=question,
             sources=sources,
         )
@@ -1342,8 +1354,8 @@ def _general_node(state: AgentState) -> AgentState:
             temperature=state["temperature"],
             timeout_seconds=state["answer_generation_timeout_seconds"],
         )
-    except OperationTimeoutError:
-        answer = "当前回答生成超时，请稍后重试，或把问题拆成更短的一轮继续提问。"
+    except Exception:
+        answer = "当前回答生成失败，请稍后重试，或把问题拆成更短的一轮继续提问。"
     state["citations"] = []
     state["answer_markdown"] = _build_markdown_with_followups(
         f"## 回答\n{answer}",

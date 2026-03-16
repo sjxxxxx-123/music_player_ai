@@ -234,6 +234,64 @@ async def upload_document_to_conversation_kb(
     return DocumentRead.model_validate(doc)
 
 
+@router.get(
+    "/conversations/{conversation_id}/knowledge-base/documents",
+    response_model=list[DocumentRead],
+)
+def list_conversation_kb_documents(
+    conversation_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[DocumentRead]:
+    """列出会话专属知识库中的所有文档。"""
+    from app.services.document_service import list_documents, get_document_chunk_count
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+    from pathlib import Path
+
+    kb_name = f"会话_{conversation_id[:64]}" if len(conversation_id) <= 64 else f"会话_{conversation_id[:56]}"
+    
+    stmt = select(KnowledgeBase).where(
+        KnowledgeBase.owner_id == current_user.id,
+        KnowledgeBase.name.like(f"会话_%")
+    )
+    all_kbs = db.scalars(stmt).all()
+    
+    kb = None
+    for candidate in all_kbs:
+        if candidate.description and f"conversation_id={conversation_id}" in candidate.description:
+            kb = candidate
+            break
+    
+    if kb is None:
+        return []
+
+    docs = list_documents(db=db, kb_id=kb.id)
+    result: list[DocumentRead] = []
+    
+    def _get_file_size(file_path: str) -> int | None:
+        path = Path(file_path)
+        if path.exists() and path.is_file():
+            return path.stat().st_size
+        return None
+
+    for document in docs:
+        # 过滤掉系统自动生成的文件（如以 "conversation_cre-" 开头的文件）
+        if document.title.startswith("conversation_cre-"):
+            continue
+            
+        payload = DocumentRead.model_validate(document)
+        result.append(
+            payload.model_copy(
+                update={
+                    "file_size": _get_file_size(payload.file_path),
+                    "chunk_count": get_document_chunk_count(db=db, document=document),
+                }
+            )
+        )
+    return result
+
+
 @router.post(
     "/conversations/{conversation_id}/composition-demo",
     response_model=CompositionDemoAnalysisResponse,

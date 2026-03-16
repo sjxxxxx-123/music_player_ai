@@ -25,6 +25,9 @@ tmp/
 *.ogg
 *.flac
 *.pkl
+app/schemas/local_models
+apiService.js
+CrePage.vue
 
 .vscode
 .idea
