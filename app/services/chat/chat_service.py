@@ -24,7 +24,7 @@ from app.services.chat.memory_store import ConversationRuntimeConfigRecord, buil
 from app.services.chat.retriever import resolve_target_knowledge_bases
 from app.services.chat.runtime_controls import trim_answer_markdown
 from app.services.chat.semantic_corrector import correct_semantic_errors
-from app.services.composition_service import is_composition_request
+from app.services.composition_service import is_composition_request, is_lyric_request
 from app.services.knowledge_base_service import ensure_conversation_knowledge_base
 
 
@@ -46,6 +46,22 @@ def _extract_effective_user_question(text: str) -> str:
 
     return content
 
+
+def _detect_creator_mode(original_prompt: str, effective_question: str) -> str | None:
+    raw = f"{original_prompt or ''}\n{effective_question or ''}".lower()
+    if not raw.strip():
+        return None
+
+    if any(token in raw for token in ["ai作词", "作词", "歌词创作", "写词", "填词"]):
+        return "lyric"
+    if any(token in raw for token in ["ai作曲", "作曲", "编曲", "和弦"]):
+        return "compose"
+    if is_lyric_request(effective_question):
+        return "lyric"
+    if is_composition_request(effective_question):
+        return "compose"
+    return None
+
 conversation_store = build_conversation_store(
     backend=settings.memory.backend,
     redis_url=settings.memory.redis_url,
@@ -53,6 +69,9 @@ conversation_store = build_conversation_store(
     max_rounds=settings.chat.max_context_rounds,
     max_context_tokens=settings.chat.max_context_tokens,
 )
+
+# 记录每个 scoped_conversation_id 最近一次的 creator_mode，用于检测模式切换
+_conversation_creator_modes: dict[str, str] = {}
 
 
 def _scoped_conversation_id(user_id: int, conversation_id: str) -> str:
@@ -208,6 +227,28 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
 
     original_prompt = latest_user.content
     merged_question = _extract_effective_user_question(original_prompt)
+    creator_mode = _detect_creator_mode(original_prompt, merged_question)
+
+    # 检测作词/作曲模式切换：若当前会话已有历史且模式发生改变，自动发起新对话
+    new_conversation_started = False
+    if creator_mode is not None:
+        stored_mode = _conversation_creator_modes.get(scoped_conversation_id)
+        if (
+            stored_mode is not None
+            and stored_mode != creator_mode
+            and len(conversation_store.get_history(scoped_conversation_id)) > 0
+        ):
+            conversation_id = uuid4().hex
+            scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+            new_conversation_started = True
+            # 重新解析会话 KB（新对话）
+            conversation_kb_id = _resolve_conversation_kb_id(
+                db=db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                enabled=payload.enable_conversation_kb,
+            )
+        _conversation_creator_modes[scoped_conversation_id] = creator_mode
     if payload.image_ocr_text:
         merged_question += f"\n[图片OCR文本]\n{payload.image_ocr_text}"
     if payload.audio_asr_text:
@@ -221,7 +262,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
 
     input_decision = dialogue_rule_engine.process_input(
         merged_question,
-        enable_keyword_rules=not is_composition_request(merged_question),
+        enable_keyword_rules=creator_mode not in {"compose", "lyric"},
     )
 
     corrected_question = input_decision.filtered_question
@@ -271,6 +312,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             "max_rounds": max_rounds,
             "conversation_kb_id": conversation_kb_id,
             "conversation_kb_ingested": conversation_kb_ingested,
+            "new_conversation_started": new_conversation_started,
         }
 
     requested_kb_ids = list(payload.knowledge_base_ids or [])
@@ -311,6 +353,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
         "enable_followup_guidance": payload.enable_followup_guidance,
         "request_tools": payload.tools,
         "tool_choice": payload.tool_choice,
+        "creator_mode": creator_mode,
         "intent": "general_chat",
         "recognized_intent": "general_chat",
         "rewritten_query": corrected_question,
@@ -366,6 +409,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
         "max_rounds": max_rounds,
         "conversation_kb_id": conversation_kb_id,
         "conversation_kb_ingested": conversation_kb_ingested,
+        "new_conversation_started": new_conversation_started,
     }
 
 
