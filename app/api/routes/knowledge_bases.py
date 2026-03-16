@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Literal
+from typing import Literal, List
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -32,6 +32,7 @@ from app.services.knowledge_base_service import (
     list_knowledge_bases,
     update_knowledge_base,
 )
+
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
 
@@ -228,3 +229,232 @@ def delete_document_from_kb(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
 
     return DocumentDeleteResponse(document_id=document_id, success=True)
+
+
+# ========== 创作者界面API ==========
+
+@router.post("/creator/upload", status_code=status.HTTP_201_CREATED)
+async def creator_upload_to_kb(
+    knowledge_base_id: int = Form(..., description="目标知识库ID"),
+    files: List[UploadFile] = File(..., description="待上传文件"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """创作者界面上传文件到知识库，支持pdf、docx、docs、txt、md格式。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+    
+    # 检查知识库是否存在并验证权限
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+    
+    # 逐个上传文件
+    results = []
+    for file in files:
+        try:
+            doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+            results.append({
+                "filename": file.filename,
+                "success": True,
+                "document_id": doc.id,
+                "message": "上传成功"
+            })
+        except Exception as e:
+            results.append({
+                "filename": file.filename,
+                "success": False,
+                "error": str(e)
+            })
+    
+    success_count = sum(1 for r in results if r["success"])
+    fail_count = len(results) - success_count
+    
+    return {
+        "success": True,
+        "total": len(results),
+        "success_count": success_count,
+        "fail_count": fail_count,
+        "results": results
+    }
+
+
+@router.post("/creator/create-and-upload", status_code=status.HTTP_201_CREATED)
+async def creator_create_kb_and_upload(
+    name: str = Form(..., description="知识库名称"),
+    description: str = Form(None, description="知识库描述"),
+    files: List[UploadFile] = File(..., description="待上传文件"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """创作者界面创建知识库并上传文件，一步到位。"""
+    from app.schemas.knowledge_base import KnowledgeBaseCreate
+    
+    # 1. 创建知识库，正确关联当前用户
+    payload = KnowledgeBaseCreate(
+        name=name,
+        description=description,
+        department="创作者"
+    )
+    
+    kb_read = create_knowledge_base(
+        db,
+        payload,
+        owner_id=current_user.id,
+        owner_name=current_user.username,
+    )
+    
+    knowledge_base_id = kb_read.id
+    
+    # 2. 上传文件
+    results = []
+    for file in files:
+        try:
+            doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+            results.append({
+                "filename": file.filename,
+                "success": True,
+                "document_id": doc.id,
+                "message": "上传成功"
+            })
+        except Exception as e:
+            results.append({
+                "filename": file.filename,
+                "success": False,
+                "error": str(e)
+            })
+    
+    success_count = sum(1 for r in results if r["success"])
+    fail_count = len(results) - success_count
+    
+    # 转换为字典格式用于返回
+    kb_dict = {
+        "id": kb_read.id,
+        "name": kb_read.name,
+        "description": kb_read.description,
+        "owner_id": kb_read.owner_id,
+        "owner_name": kb_read.owner_name,
+        "department": kb_read.department,
+        "status": kb_read.status,
+        "document_count": kb_read.document_count,
+        "created_at": kb_read.created_at.isoformat() if kb_read.created_at else None,
+    }
+    
+    return {
+        "success": True,
+        "knowledge_base": kb_dict,
+        "total": len(results),
+        "success_count": success_count,
+        "fail_count": fail_count,
+        "results": results
+    }
+
+
+@router.get("/creator/list", response_model=list)
+def creator_list_knowledge_bases(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list:
+    """创作者界面获取用户的知识库列表。"""
+    from app.schemas.knowledge_base import KnowledgeBaseListQuery
+    query = KnowledgeBaseListQuery(status="active")
+    return list_knowledge_bases(
+        db,
+        current_user_id=current_user.id,
+        current_role=current_user.role,
+        query=query,
+    )
+
+
+@router.get("/creator/{knowledge_base_id}/documents", response_model=list)
+def creator_list_documents(
+    knowledge_base_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list:
+    """创作者界面获取知识库中的文档列表。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+    from pathlib import Path
+    
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该知识库")
+    
+    docs = list_documents(db, knowledge_base_id)
+    
+    result = []
+    for doc in docs:
+        file_size = 0
+        try:
+            file_path = Path(doc.file_path)
+            if file_path.exists():
+                file_size = file_path.stat().st_size
+        except Exception:
+            pass
+        
+        result.append({
+            "id": doc.id,
+            "title": doc.title,
+            "file_path": doc.file_path,
+            "status": doc.status,
+            "created_at": doc.created_at.isoformat() if doc.created_at else None,
+            "updated_at": doc.created_at.isoformat() if doc.created_at else None,
+            "file_size": file_size,
+        })
+    
+    return result
+
+
+@router.delete("/creator/{knowledge_base_id}", status_code=status.HTTP_200_OK)
+def creator_delete_knowledge_base(
+    knowledge_base_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """创作者界面删除知识库。"""
+    try:
+        result = delete_knowledge_base(
+            db,
+            kb_id=knowledge_base_id,
+            mode="physical",
+            current_user=current_user,
+        )
+        return {
+            "success": True,
+            "message": "知识库已删除",
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
+
+
+@router.delete("/creator/{knowledge_base_id}/documents/{document_id}", status_code=status.HTTP_200_OK)
+def creator_delete_document(
+    knowledge_base_id: int,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """创作者界面删除知识库中的文档。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+    
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+    
+    success = delete_document(db, knowledge_base_id, document_id)
+    if not success:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    
+    return {
+        "success": True,
+        "message": "文档已删除",
+    }

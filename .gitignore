@@ -25,3 +25,7 @@ tmp/
 *.ogg
 *.flac
 *.pkl
+app/schemas/local_models
+config/config.yaml
+apiService.js
+CrePage.vue

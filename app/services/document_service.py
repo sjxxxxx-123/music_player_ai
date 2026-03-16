@@ -6,28 +6,111 @@
 from __future__ import annotations
 
 import hashlib
-import io
+import logging
+import os
 import re
 import uuid
 from pathlib import Path
 from typing import Any
 
+import torch
 from fastapi import UploadFile
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from sentence_transformers import SentenceTransformer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+try:
+    from langchain_community.document_loaders import (
+        TextLoader,
+        PyMuPDFLoader,
+        Docx2txtLoader,
+        JSONLoader
+    )
+    HAVE_LANGCHAIN_LOADERS = True
+except ImportError:
+    HAVE_LANGCHAIN_LOADERS = False
 
 from app.core.chroma import get_chroma_client
 from app.core.config import BASE_DIR, settings
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 
+logger = logging.getLogger(__name__)
+
+# 模型配置
+_embedding_model = None
+_embedding_model_type = None
+
+
+def _try_load_local_model():
+    """尝试加载本地 BGE Embedding 模型"""
+    global _embedding_model, _embedding_model_type
+    try:
+        base_dir = Path(__file__).resolve().parent.parent / "schemas"
+        model_path = base_dir / "local_models" / "models--BAAI--bge-base-zh-v1.5" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65"
+        
+        if not model_path.exists():
+            logger.warning(f"本地模型路径不存在: {model_path}")
+            return False
+        
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info(f"尝试加载本地 BGE 模型，设备: {device}")
+        logger.info(f"模型路径: {model_path}")
+        
+        _embedding_model = SentenceTransformer(
+            model_name_or_path=str(model_path),
+            device=device,
+            cache_folder=str(base_dir / "local_models")
+        )
+        _embedding_model_type = "local_bge"
+        logger.info("✅ 本地 BGE 模型加载成功")
+        return True
+    except Exception as e:
+        logger.warning(f"❌ 本地 BGE 模型加载失败: {str(e)}")
+        return False
+
+
+def _try_load_qwen_model():
+    """尝试加载千问 Embedding 模型"""
+    global _embedding_model, _embedding_model_type
+    try:
+        from langchain_community.embeddings import DashScopeEmbeddings
+        
+        logger.info("尝试加载千问模型")
+        _embedding_model = DashScopeEmbeddings(model="text-embedding-v2")
+        _embedding_model_type = "qwen"
+        logger.info("✅ 千问模型加载成功")
+        return True
+    except Exception as e:
+        logger.warning(f"❌ 千问模型加载失败: {str(e)}")
+        return False
+
+
+def _get_embedding_model():
+    """获取 Embedding 模型（优先本地，失败则用千问）"""
+    global _embedding_model, _embedding_model_type
+    if _embedding_model is not None:
+        return _embedding_model, _embedding_model_type
+    
+    logger.info("开始初始化 Embedding 模型...")
+    
+    if _try_load_local_model():
+        logger.info(f"当前使用模型: {_embedding_model_type}")
+        return _embedding_model, _embedding_model_type
+    
+    if _try_load_qwen_model():
+        logger.info(f"当前使用模型: {_embedding_model_type}")
+        return _embedding_model, _embedding_model_type
+    
+    raise RuntimeError("无法加载任何 Embedding 模型，请检查本地模型或千问 API 配置")
+
 # 上传文件落盘目录
 _UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 
-# 每个分块的目标字符数（中文约 300~500 字/块）
-_CHUNK_SIZE = 800
-_CHUNK_OVERLAP = 100
+# 每个分块的目标字符数（按照新的配置）
+_CHUNK_SIZE = 100
+_CHUNK_OVERLAP = 10
 
 
 # ---------------------------------------------------------------------------
@@ -42,7 +125,9 @@ def _validate_upload(file: UploadFile) -> None:
     """校验文件大小与扩展名（安全边界层）。"""
     allowed = {e.lower() for e in settings.upload.allowed_extensions}
     ext = _ext(file.filename or "")
+    logger.info(f"校验文件: filename={file.filename}, ext={ext}, allowed_extensions={allowed}")
     if ext not in allowed:
+        logger.error(f"不支持的文件类型: filename={file.filename}, ext={ext}")
         raise ValueError(f"不支持的文件类型 .{ext}，允许：{', '.join(sorted(allowed))}")
 
 
@@ -52,6 +137,7 @@ def _sha256(data: bytes) -> str:
 
 def _save_file(kb_id: int, filename: str, data: bytes) -> Path:
     """将上传文件落盘，返回绝对路径。"""
+    logger.info(f"保存文件: kb_id={kb_id}, filename={filename}, size={len(data)} bytes")
     dest_dir = _UPLOAD_DIR / str(kb_id)
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^\w.\-]", "_", Path(filename).name)
@@ -61,52 +147,80 @@ def _save_file(kb_id: int, filename: str, data: bytes) -> Path:
         stem = Path(safe_name).stem
         suffix = Path(safe_name).suffix
         dest_path = dest_dir / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+        logger.warning(f"文件已存在，重命名为: {dest_path.name}")
     dest_path.write_bytes(data)
+    logger.info(f"文件保存成功: {dest_path}")
     return dest_path
 
 
 # ---------------------------------------------------------------------------
-# 文档解析：Returns plain-text string
+# 文档解析：使用 langchain 加载器
 # ---------------------------------------------------------------------------
 
-def _parse_pdf(data: bytes) -> str:
+def _load_document_with_langchain(file_path: str, ext: str) -> str:
+    """使用 langchain 加载器加载文档，返回纯文本。"""
+    if not HAVE_LANGCHAIN_LOADERS:
+        logger.warning("langchain_community 加载器不可用，使用备用方法")
+        return None
+    
     try:
-        import pypdf  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError("解析 PDF 需要安装 pypdf：pip install pypdf") from exc
+        logger.info(f"使用 langchain 加载器解析文档: {file_path}")
+        
+        if ext == "pdf":
+            loader = PyMuPDFLoader(file_path=file_path)
+        elif ext in ["docx", "docs"]:
+            loader = Docx2txtLoader(file_path=file_path)
+        elif ext in {"txt", "md"}:
+            loader = TextLoader(file_path=file_path, encoding="utf-8")
+        elif ext == "json":
+            loader = JSONLoader(
+                file_path=file_path,
+                jq_schema=".",
+                text_content=False
+            )
+        else:
+            logger.warning(f"langchain 加载器不支持的文件类型: .{ext}")
+            return None
+        
+        docs = loader.load()
+        logger.info(f"langchain 加载器成功加载: 文档数量={len(docs)}")
+        
+        all_text = "\n\n".join([doc.page_content for doc in docs])
+        logger.info(f"langchain 加载器解析完成: 总文本长度={len(all_text)}")
+        return all_text
+    
+    except Exception as e:
+        logger.warning(f"langchain 加载器失败: {str(e)}，使用备用方法")
+        return None
 
-    reader = pypdf.PdfReader(io.BytesIO(data))
-    parts: list[str] = []
-    for page in reader.pages:
-        text = page.extract_text() or ""
-        parts.append(text)
-    return "\n\n".join(parts)
 
-
-def _parse_docx(data: bytes) -> str:
-    try:
-        import docx  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError("解析 DOCX 需要安装 python-docx：pip install python-docx") from exc
-
-    doc = docx.Document(io.BytesIO(data))
-    return "\n\n".join(p.text for p in doc.paragraphs if p.text.strip())
-
-
-def _parse_text(data: bytes) -> str:
-    return data.decode("utf-8", errors="ignore")
-
-
-def parse_document(filename: str, data: bytes) -> str:
+def parse_document(file_path: str, filename: str) -> str:
     """根据扩展名分派解析器，返回纯文本。"""
     ext = _ext(filename)
-    if ext == "pdf":
-        return _parse_pdf(data)
-    if ext == "docx":
-        return _parse_docx(data)
-    if ext in {"txt", "md"}:
-        return _parse_text(data)
-    raise ValueError(f"不支持解析文件类型 .{ext}")
+    logger.info(f"解析文档: filename={filename}, ext={ext}, path={file_path}")
+    
+    try:
+        # 优先使用 langchain 加载器
+        text = _load_document_with_langchain(file_path, ext)
+        if text is not None:
+            return text
+        
+        logger.warning("langchain 加载器不可用，使用备用解析方法")
+        
+        # 备用方法：直接读取文本文件
+        if ext in {"txt", "md"}:
+            logger.info("备用方法：解析文本文件")
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                result = f.read()
+            logger.info(f"文本解析完成: 文本长度: {len(result)}")
+            return result
+        
+        logger.error(f"不支持解析文件类型: .{ext}")
+        raise ValueError(f"不支持解析文件类型 .{ext}")
+    
+    except Exception as e:
+        logger.exception(f"文档解析失败: filename={filename}, error={str(e)}")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -114,12 +228,15 @@ def parse_document(filename: str, data: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 def _split_text(text: str) -> list[str]:
+    logger.info(f"开始文本分块: 文本长度={len(text)}, chunk_size={_CHUNK_SIZE}, chunk_overlap={_CHUNK_OVERLAP}")
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=_CHUNK_SIZE,
         chunk_overlap=_CHUNK_OVERLAP,
-        separators=["\n\n", "\n", "。", "！", "？", "；", " ", ""],
+        separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
     )
-    return splitter.split_text(text)
+    chunks = splitter.split_text(text)
+    logger.info(f"文本分块完成: 共生成 {len(chunks)} 个文本块")
+    return chunks
 
 
 def _embed_and_store(
@@ -129,31 +246,65 @@ def _embed_and_store(
     file_path: str,
     chunks: list[str],
 ) -> None:
-    """将文本块添加到 Chroma collection（Chroma 内置 embedding）。"""
+    """将文本块添加到 Chroma collection（自动选择模型）。"""
     if not chunks:
+        logger.warning("没有文本块需要存储")
         return
 
-    client = get_chroma_client()
-    collection = client.get_collection(name=collection_name)
+    logger.info(f"开始向量化存储: collection_name={collection_name}, doc_id={doc_id}, chunk_count={len(chunks)}")
+    
+    try:
+        # 获取 Embedding 模型
+        model, model_type = _get_embedding_model()
+        logger.info(f"使用模型类型: {model_type}")
+        
+        # 根据模型类型生成 embeddings
+        if model_type == "local_bge":
+            logger.info("使用本地 BGE 模型生成向量...")
+            embeddings = model.encode(
+                chunks,
+                normalize_embeddings=True,
+                batch_size=32,
+                show_progress_bar=True,
+                convert_to_numpy=True
+            )
+            embeddings_list = embeddings.tolist()
+            logger.info(f"向量生成完成: embeddings_shape={embeddings.shape}")
+        elif model_type == "qwen":
+            logger.info("使用千问模型生成向量...")
+            embeddings_list = model.embed_documents(chunks)
+            logger.info(f"向量生成完成: vector_count={len(embeddings_list)}")
+        else:
+            raise ValueError(f"未知的模型类型: {model_type}")
 
-    chunk_ids: list[str] = [f"doc{doc_id}_chunk{i}" for i in range(len(chunks))]
-    metadatas: list[dict[str, Any]] = [
-        {
-            "doc_id": doc_id,
-            "document_id": str(doc_id),
-            "title": Path(filename).stem,
-            "file_path": file_path,
-            "document_type": _ext(filename),
-            "chunk_index": i,
-        }
-        for i in range(len(chunks))
-    ]
+        # 存储到 ChromaDB
+        client = get_chroma_client()
+        collection = client.get_collection(name=collection_name)
 
-    collection.add(
-        ids=chunk_ids,
-        documents=chunks,
-        metadatas=metadatas,
-    )
+        chunk_ids: list[str] = [f"doc{doc_id}_chunk{i}" for i in range(len(chunks))]
+        metadatas: list[dict[str, Any]] = [
+            {
+                "doc_id": doc_id,
+                "document_id": str(doc_id),
+                "title": Path(filename).stem,
+                "file_path": file_path,
+                "document_type": _ext(filename),
+                "chunk_index": i,
+            }
+            for i in range(len(chunks))
+        ]
+
+        logger.info(f"添加向量到 Chroma: chunk_ids={chunk_ids[0]}...{chunk_ids[-1] if len(chunk_ids) > 1 else ''}")
+        collection.add(
+            ids=chunk_ids,
+            embeddings=embeddings_list,
+            documents=chunks,
+            metadatas=metadatas,
+        )
+        logger.info(f"✅ 向量化存储成功: doc_id={doc_id}, chunk_count={len(chunks)}, model={model_type}")
+    except Exception as e:
+        logger.exception(f"❌ 向量化存储失败: collection_name={collection_name}, doc_id={doc_id}, error={str(e)}")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -190,66 +341,89 @@ async def upload_document(
     Returns:
         已持久化的 Document ORM 对象。
     """
-    _validate_upload(file)
-
-    data = await file.read()
-
-    # 文件大小限制
-    max_bytes = settings.upload.max_file_size_mb * 1024 * 1024
-    if len(data) > max_bytes:
-        raise ValueError(f"文件超过大小限制（最大 {settings.upload.max_file_size_mb} MB）")
-
-    content_hash = _sha256(data)
-
-    # 拒绝重复文件（同 KB 内）
-    existing = db.scalar(
-        select(Document).where(Document.content_hash == content_hash)
-    )
-    if existing is not None:
-        raise ValueError("该文档已存在于知识库中（内容相同）")
-
-    # 获取知识库信息（调用方已确保权限）
-    kb = db.get(KnowledgeBase, kb_id)
-    if kb is None:
-        raise ValueError("知识库不存在")
-
-    # 落盘
-    saved_path = _save_file(kb_id, file.filename or "document", data)
-
-    # 解析
-    raw_text = parse_document(file.filename or "document", data)
-
-    # 写 DB（先获取 ID）
-    doc = Document(
-        knowledge_base_id=kb_id,
-        title=Path(file.filename or "document").stem,
-        file_path=str(saved_path),
-        content_hash=content_hash,
-        status="processing",
-    )
-    db.add(doc)
-    db.commit()
-    db.refresh(doc)
-
-    # 分块 + 向量化
+    logger.info(f"开始文档上传流程: kb_id={kb_id}, filename={file.filename}")
+    
     try:
-        chunks = _split_text(raw_text)
-        _embed_and_store(
-            collection_name=kb.chroma_collection_name,
-            doc_id=doc.id,
-            filename=file.filename or "document",
-            file_path=str(saved_path),
-            chunks=chunks,
+        _validate_upload(file)
+        logger.info("文件校验通过")
+
+        data = await file.read()
+        logger.info(f"文件读取成功: size={len(data)} bytes")
+
+        # 文件大小限制
+        max_bytes = settings.upload.max_file_size_mb * 1024 * 1024
+        if len(data) > max_bytes:
+            error_msg = f"文件超过大小限制（最大 {settings.upload.max_file_size_mb} MB）"
+            logger.error(error_msg)
+            raise ValueError(error_msg)
+
+        content_hash = _sha256(data)
+        logger.info(f"文件内容哈希计算完成: hash={content_hash[:16]}...")
+
+        # 获取知识库信息（调用方已确保权限）
+        kb = db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            error_msg = f"知识库不存在: kb_id={kb_id}"
+            logger.error(error_msg)
+            raise ValueError(error_msg)
+        logger.info(f"找到目标知识库: kb_name={kb.name}, chroma_collection={kb.chroma_collection_name}")
+
+        # 拒绝重复文件（仅在同一 KB 内）
+        existing = db.scalar(
+            select(Document).where(
+                Document.content_hash == content_hash,
+                Document.knowledge_base_id == kb_id
+            )
         )
-        doc.status = "indexed"
-    except Exception:
-        doc.status = "error"
-    finally:
+        if existing is not None:
+            error_msg = "该文档已存在于当前知识库中（内容相同）"
+            logger.warning(error_msg)
+            raise ValueError(error_msg)
+
+        # 落盘
+        saved_path = _save_file(kb_id, file.filename or "document", data)
+
+        # 解析（从文件路径加载）
+        raw_text = parse_document(str(saved_path), file.filename or "document")
+
+        # 写 DB（先获取 ID）
+        doc = Document(
+            knowledge_base_id=kb_id,
+            title=Path(file.filename or "document").stem,
+            file_path=str(saved_path),
+            content_hash=content_hash,
+            status="processing",
+        )
         db.add(doc)
         db.commit()
         db.refresh(doc)
+        logger.info(f"文档记录已写入数据库: doc_id={doc.id}")
 
-    return doc
+        # 分块 + 向量化
+        try:
+            chunks = _split_text(raw_text)
+            _embed_and_store(
+                collection_name=kb.chroma_collection_name,
+                doc_id=doc.id,
+                filename=file.filename or "document",
+                file_path=str(saved_path),
+                chunks=chunks,
+            )
+            doc.status = "indexed"
+            logger.info(f"文档处理完成: doc_id={doc.id}, status=indexed")
+        except Exception as e:
+            doc.status = "error"
+            logger.exception(f"文档向量化处理失败: doc_id={doc.id}, error={str(e)}")
+        finally:
+            db.add(doc)
+            db.commit()
+            db.refresh(doc)
+
+        logger.info(f"文档上传流程完成: doc_id={doc.id}, status={doc.status}")
+        return doc
+    except Exception as e:
+        logger.exception(f"文档上传流程异常: filename={file.filename}, error={str(e)}")
+        raise
 
 
 def list_documents(db: Session, kb_id: int) -> list[Document]:
