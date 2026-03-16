@@ -80,6 +80,7 @@ upload:
     - txt
     - md
     - docx
+    - docs
 
 cors:
   allow_origins:
