@@ -119,41 +119,44 @@ class IntentRecognizer:
         if not llm_gateway.enabled:
             return None
 
-        prompt = [
-            {
-                "role": "system",
-                "content": (
-                    "你是意图路由器。"
-                    "只能输出一个标签，不要解释：knowledge_query、tool_use、general_chat、"
-                    "knowledge_base_management、system_help、pandas_analyzer。"
-                    f"可用条件：has_kb={has_kb}, has_dataset={has_dataset}。"
-                    "如果用户提到运行分析/执行工具/代码，优先 tool_use；"
-                    "如果是知识检索问答优先 knowledge_query。"
-                ),
-            },
-            {"role": "user", "content": question},
-        ]
-        label = llm_gateway.generate(
-            prompt,
-            model=settings.chat.routing_model,
-            temperature=0,
-        ).strip().lower()
+        try:
+            prompt = [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是意图路由器。"
+                        "只能输出一个标签，不要解释：knowledge_query、tool_use、general_chat、"
+                        "knowledge_base_management、system_help、pandas_analyzer。"
+                        f"可用条件：has_kb={has_kb}, has_dataset={has_dataset}。"
+                        "如果用户提到运行分析/执行工具/代码，优先 tool_use；"
+                        "如果是知识检索问答优先 knowledge_query。"
+                    ),
+                },
+                {"role": "user", "content": question},
+            ]
+            label = llm_gateway.generate(
+                prompt,
+                model=settings.chat.routing_model,
+                temperature=0,
+            ).strip().lower()
 
-        if not label or label.startswith("当前未配置外部 llm"):
+            if not label or label.startswith("当前未配置外部 llm"):
+                return None
+
+            for candidate in [
+                "knowledge_query",
+                "tool_use",
+                "general_chat",
+                "knowledge_base_management",
+                "system_help",
+                "pandas_analyzer",
+            ]:
+                if candidate in label:
+                    intent = self._normalize_label(candidate, has_kb=has_kb, has_dataset=has_dataset)
+                    return IntentResult(intent=intent, confidence=0.9, source="llm")
             return None
-
-        for candidate in [
-            "knowledge_query",
-            "tool_use",
-            "general_chat",
-            "knowledge_base_management",
-            "system_help",
-            "pandas_analyzer",
-        ]:
-            if candidate in label:
-                intent = self._normalize_label(candidate, has_kb=has_kb, has_dataset=has_dataset)
-                return IntentResult(intent=intent, confidence=0.9, source="llm")
-        return None
+        except Exception:
+            return None
 
     def _normalize_label(self, label: str, *, has_kb: bool, has_dataset: bool) -> IntentLabel:
         value = label.strip().lower()

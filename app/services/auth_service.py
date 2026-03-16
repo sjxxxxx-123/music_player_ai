@@ -50,6 +50,9 @@ def ensure_admin_user(db: Session) -> None:
 
     if get_user_by_username(db, username):
         return
+    
+    if get_user_by_email(db, email):
+        return
 
     admin = User(
         username=username,
