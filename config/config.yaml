@@ -81,6 +81,15 @@ upload:
     - md
     - docx
     - docs
+    - csv
+    - xlsx
+    - xslx
+    - mid
+    - midi
+    - musicxml
+    - mxl
+    - xml
+    - abc
 
 cors:
   allow_origins:

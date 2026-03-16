@@ -28,3 +28,7 @@ tmp/
 app/schemas/local_models
 apiService.js
 CrePage.vue
+
+.vscode
+.idea
+data/knowledge_bases/metadata/*

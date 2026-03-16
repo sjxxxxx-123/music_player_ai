@@ -86,6 +86,10 @@ class ChatCompletionRequest(BaseModel):
         default=True,
         description="是否在答案末尾附加追问引导问题",
     )
+    enable_conversation_kb: bool = Field(
+        default=False,
+        description="是否启用会话独立知识库（开启后本轮对话会写入该会话专属知识库并参与检索）",
+    )
     tools: list[dict[str, Any]] | None = Field(
         default=None,
         description="OpenAI tool definitions",
@@ -139,6 +143,8 @@ class ChatCompletionResponse(BaseModel):
     citations: list[CitationItem] = Field(default_factory=list)
     sources: list[SourceItem] = Field(default_factory=list)
     top_similarity_score: float | None = None
+    conversation_kb_id: int | None = None
+    conversation_kb_ingested: bool | None = None
 
 
 class ConversationTurn(BaseModel):
@@ -204,6 +210,7 @@ class QuickAskRequest(BaseModel):
     enable_question_rewrite: bool = True
     enable_llm_enhancement: bool = True
     enable_followup_guidance: bool = True
+    enable_conversation_kb: bool = False
     stream: bool = False
 
 

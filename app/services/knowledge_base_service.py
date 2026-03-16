@@ -30,13 +30,33 @@ _KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
 
 def _slugify_name(name: str) -> str:
-    normalized = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "_", name.strip())
+    normalized = re.sub(r"[^a-zA-Z0-9]+", "_", name.strip())
     normalized = re.sub(r"_+", "_", normalized).strip("_")
     return normalized.lower() or "kb"
 
 
+def _slugify_collection_name(name: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).lower()
+    normalized = re.sub(r"_+", "_", normalized).strip("_-")
+    normalized = normalized[:50]
+    normalized = re.sub(r"^[^a-z0-9]+", "", normalized)
+    normalized = re.sub(r"[^a-z0-9]+$", "", normalized)
+
+    if not normalized:
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+        normalized = f"kb{digest}"
+    return normalized
+
+
 def _build_collection_name(name: str) -> str:
-    return f"kb_{_slugify_name(name)[:32]}_{uuid4().hex[:8]}"
+    # Chroma collection name must be ASCII-safe with strict start/end constraints.
+    slug = _slugify_collection_name(name)
+    return f"kb_{slug}_{uuid4().hex[:8]}"
+
+
+def _conversation_kb_name(conversation_id: str) -> str:
+    suffix = _slugify_name(conversation_id)[:64]
+    return f"会话_{suffix or uuid4().hex[:8]}"
 
 
 def _kb_meta_path(kb_id: int) -> Path:
@@ -131,6 +151,20 @@ def _query_accessible_kb(db: Session, *, kb_id: int, current_user: User) -> Know
     if current_user.role != UserRole.admin:
         statement = statement.where(KnowledgeBase.owner_id == current_user.id)
     return db.scalar(statement)
+
+
+def _find_conversation_kb(db: Session, *, owner_id: int, conversation_id: str) -> KnowledgeBase | None:
+    rows = list(db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == owner_id)).all())
+    for row in rows:
+        meta = _load_kb_meta(row.id)
+        if str(meta.get("scope") or "") != "conversation":
+            continue
+        if str(meta.get("conversation_id") or "") != conversation_id:
+            continue
+        if str(meta.get("status") or "active") == "deleted":
+            continue
+        return row
+    return None
 
 
 def create_knowledge_base(
@@ -467,3 +501,43 @@ def build_document_preview_text(document: Document, max_chars: int = 4000) -> st
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + "\n...（预览已截断）"
+
+
+def ensure_conversation_knowledge_base(
+    db: Session,
+    *,
+    owner: User,
+    conversation_id: str,
+) -> KnowledgeBase:
+    """确保会话拥有独立知识库，不存在时自动创建。"""
+    existing = _find_conversation_kb(db, owner_id=owner.id, conversation_id=conversation_id)
+    if existing is not None:
+        return existing
+
+    kb_name = _conversation_kb_name(conversation_id)
+    created = create_knowledge_base(
+        db,
+        KnowledgeBaseCreate(
+            name=kb_name,
+            description=f"会话自动知识库（conversation_id={conversation_id}）",
+            owner_name=owner.username,
+        ),
+        owner_id=owner.id,
+        owner_name=owner.username,
+    )
+
+    kb = db.get(KnowledgeBase, created.id)
+    if kb is None:
+        raise ValueError("会话知识库创建失败")
+
+    meta = _load_kb_meta(kb.id, owner_name=owner.username)
+    meta.update(
+        {
+            "scope": "conversation",
+            "conversation_id": conversation_id,
+            "status": "active",
+            "deleted_at": None,
+        }
+    )
+    _save_kb_meta(kb.id, meta)
+    return kb

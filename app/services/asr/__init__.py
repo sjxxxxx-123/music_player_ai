@@ -1,3 +1,3 @@
-from app.services.asr.asr_service import ASRServiceError, transcribe_audio
+from app.services.asr.asr_service import ASRServiceError, analyze_reference_audio, transcribe_audio
 
-__all__ = ["transcribe_audio", "ASRServiceError"]
+__all__ = ["transcribe_audio", "analyze_reference_audio", "ASRServiceError"]
