@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -99,6 +100,32 @@ def _vector_count(collection_name: str) -> int | None:
         collection = get_chroma_client().get_collection(name=collection_name)
         return int(collection.count())
     except Exception:
+        return None
+
+
+def _clone_document_file(source_file_path: str, target_kb_id: int) -> str:
+    source_path = Path(source_file_path)
+    if not source_path.exists() or not source_path.is_file():
+        return source_file_path
+
+    target_dir = BASE_DIR / "data" / "uploads" / str(target_kb_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    target_path = target_dir / source_path.name
+    if target_path.exists():
+        target_path = target_dir / f"{source_path.stem}_{uuid4().hex[:6]}{source_path.suffix}"
+
+    shutil.copy2(source_path, target_path)
+    return str(target_path)
+
+
+def _extract_doc_id_from_chunk_id(chunk_id: str) -> int | None:
+    match = re.match(r"^doc(\d+)_chunk\d+$", chunk_id)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
         return None
 
 
@@ -363,10 +390,16 @@ def delete_knowledge_base(
     )
 
 
-def _clone_collection_vectors(source_collection_name: str, target_collection_name: str) -> None:
+def _clone_collection_vectors(
+    source_collection_name: str,
+    target_collection_name: str,
+    *,
+    doc_id_map: dict[int, int] | None = None,
+) -> None:
     client = get_chroma_client()
     source = client.get_collection(name=source_collection_name)
     target = client.get_collection(name=target_collection_name)
+    doc_id_map = doc_id_map or {}
 
     offset = 0
     batch_size = 200
@@ -376,17 +409,52 @@ def _clone_collection_vectors(source_collection_name: str, target_collection_nam
             offset=offset,
             include=["documents", "metadatas", "embeddings"],
         )
-        ids = chunk.get("ids") or []
+        source_ids = list(chunk.get("ids") or [])
+        source_metadatas = list(chunk.get("metadatas") or [])
+        source_documents = chunk.get("documents")
+        source_embeddings = chunk.get("embeddings")
+        ids: list[str] = []
+        metadatas: list[dict] = []
+
+        for idx, raw_id in enumerate(source_ids):
+            chunk_id = str(raw_id)
+            metadata = source_metadatas[idx] if idx < len(source_metadatas) and isinstance(source_metadatas[idx], dict) else {}
+            new_metadata = dict(metadata)
+
+            old_doc_id: int | None = None
+            doc_id_raw = new_metadata.get("doc_id")
+            if isinstance(doc_id_raw, int):
+                old_doc_id = doc_id_raw
+            elif isinstance(doc_id_raw, str) and doc_id_raw.isdigit():
+                old_doc_id = int(doc_id_raw)
+            else:
+                document_id_raw = new_metadata.get("document_id")
+                if isinstance(document_id_raw, str) and document_id_raw.isdigit():
+                    old_doc_id = int(document_id_raw)
+                else:
+                    old_doc_id = _extract_doc_id_from_chunk_id(chunk_id)
+
+            new_doc_id = doc_id_map.get(old_doc_id) if old_doc_id is not None else None
+            if new_doc_id is not None:
+                new_metadata["doc_id"] = new_doc_id
+                new_metadata["document_id"] = str(new_doc_id)
+                chunk_match = re.match(r"^doc\d+_chunk(\d+)$", chunk_id)
+                if chunk_match:
+                    chunk_id = f"doc{new_doc_id}_chunk{chunk_match.group(1)}"
+
+            ids.append(chunk_id)
+            metadatas.append(new_metadata)
+
         if not ids:
             break
 
         kwargs: dict = {"ids": ids}
-        if chunk.get("documents") is not None:
-            kwargs["documents"] = chunk["documents"]
-        if chunk.get("metadatas") is not None:
-            kwargs["metadatas"] = chunk["metadatas"]
-        if chunk.get("embeddings") is not None:
-            kwargs["embeddings"] = chunk["embeddings"]
+        if source_documents is not None:
+            kwargs["documents"] = source_documents
+        if metadatas:
+            kwargs["metadatas"] = metadatas
+        if source_embeddings is not None:
+            kwargs["embeddings"] = source_embeddings
 
         target.add(**kwargs)
         offset += len(ids)
@@ -443,24 +511,32 @@ def clone_knowledge_base(
 
     if payload.include_documents:
         source_docs = list(db.scalars(select(Document).where(Document.knowledge_base_id == source.id)).all())
+        doc_id_map: dict[int, int] = {}
         for index, doc in enumerate(source_docs):
             unique_hash = hashlib.sha256(
                 f"{doc.content_hash}:{source.id}:{clone_kb.id}:{index}".encode("utf-8")
             ).hexdigest()
-            db.add(
-                Document(
-                    knowledge_base_id=clone_kb.id,
-                    title=doc.title,
-                    file_path=doc.file_path,
-                    content_hash=unique_hash,
-                    status=doc.status,
-                )
+            new_doc = Document(
+                knowledge_base_id=clone_kb.id,
+                title=doc.title,
+                file_path=_clone_document_file(doc.file_path, clone_kb.id),
+                content_hash=unique_hash,
+                status=doc.status,
             )
+            db.add(new_doc)
+            db.flush()
+            doc_id_map[doc.id] = new_doc.id
         db.commit()
+    else:
+        doc_id_map = {}
 
     if payload.include_vectors:
         try:
-            _clone_collection_vectors(source.chroma_collection_name, clone_kb.chroma_collection_name)
+            _clone_collection_vectors(
+                source.chroma_collection_name,
+                clone_kb.chroma_collection_name,
+                doc_id_map=doc_id_map,
+            )
         except Exception:
             # Keep cloned KB metadata/documents even if vector copy fails.
             pass
