@@ -2,23 +2,32 @@ app:
   name: AI Knowledge Base Platform
   version: 0.1.0
   external_prefix_aliases:
-    - /ai-api
-
+  - /ai-api
 database:
   url: mysql+pymysql://root:123456@localhost:3306/music?charset=utf8mb4
-
 security:
   jwt_secret_key: ${JWT_SECRET_KEY}
   jwt_algorithm: HS256
   access_token_expire_minutes: 120
-
 models:
   model_root_path: ./models
-  default_embedding_model: bge-base-zh-v1.5
-
+  default_embedding_model: qwen-text-embedding-v2
+  embedding_models:
+  - name: bge-base-zh-v1.5
+    path: ./app/schemas/local_models/models--BAAI--bge-base-zh-v1.5/snapshots/f03589ceff5aac7111bd60cfc7d497ca17ecac65
+    dimension: 768
+    description: 本地 BGE 中文向量模型
+    backend: local
+    enabled: true
+  - name: qwen-text-embedding-v2
+    path: dashscope://text-embedding-v2
+    dimension: 1536
+    description: DashScope 千问向量模型
+    backend: dashscope
+    remote_model: text-embedding-v2
+    enabled: true
 vector_db:
   chroma_persist_path: ./data/chroma
-
 chat:
   default_model: qwen-3.5-plus
   routing_model: qwen-turbo
@@ -34,68 +43,65 @@ chat:
   max_context_rounds: 10
   max_context_tokens: 3000
   quick_questions:
-    - 请总结知识库里与周杰伦相关的歌曲风格要点，并给出3个代表作。
-    - 对比《青花瓷》和《告白气球》的主题、编曲和情绪表达。
-    - 基于知识库推荐5首适合新手弹唱的中文歌曲，并标注难度与理由。
-    - 请按“抒情/节奏感强”两类各推荐3首歌，并给出场景建议。
-    - 如果我要做“华语流行音乐入门歌单”，请给出分阶段建议（初级/进阶）。
-
+  - 请总结知识库里与周杰伦相关的歌曲风格要点，并给出3个代表作。
+  - 对比《青花瓷》和《告白气球》的主题、编曲和情绪表达。
+  - 基于知识库推荐5首适合新手弹唱的中文歌曲，并标注难度与理由。
+  - 请按“抒情/节奏感强”两类各推荐3首歌，并给出场景建议。
+  - 如果我要做“华语流行音乐入门歌单”，请给出分阶段建议（初级/进阶）。
 dialogue:
   kb_fallback_message: 未在知识库中找到相关答案，请换个问题试试。
   sensitive_words_enabled: true
-  sensitive_words_replacement: "*"
+  sensitive_words_replacement: '*'
   sensitive_words_file: ./data/rules/sensitive_words.txt
   keyword_rules_enabled: true
   keyword_rules_file: ./data/rules/dialogue_rules.json
   refusal_enabled: true
   refusal_config_file: ./data/rules/refusal_config.json
   refusal_keywords:
-    - 政治敏感
-    - 仇恨
-    - 暴力
-    - 色情
-    - 恶意攻击
-    - 辱骂
-    - 外挂
-    - 刷单
+  - 政治敏感
+  - 仇恨
+  - 暴力
+  - 色情
+  - 恶意攻击
+  - 辱骂
+  - 外挂
+  - 刷单
   refusal_message: 该问题不在可回答范围内，请咨询平台业务相关内容。
-
 memory:
   backend: sql
   redis_url: redis://localhost:6379/0
   max_messages: 80
-
 pandas_analyzer:
   dataset_root_path: ./data/datasets
   execution_timeout_seconds: 12
-
 asr:
   model: qwen3-asr-flash-2026-02-10
   max_audio_size_mb: 7
-
 upload:
   max_file_size_mb: 20
   allowed_extensions:
-    - pdf
-    - txt
-    - md
-    - docx
-    - docs
-    - csv
-    - xlsx
-    - xslx
-    - mid
-    - midi
-    - musicxml
-    - mxl
-    - xml
-    - abc
-
+  - pdf
+  - txt
+  - md
+  - docx
+  - docs
+  - csv
+  - xlsx
+  - xslx
+  - mid
+  - midi
+  - musicxml
+  - mxl
+  - xml
+  - abc
+text_split:
+  default_chunk_size: 500
+  default_chunk_overlap: 50
 cors:
   allow_origins:
-    - http://localhost:5173
-    - http://127.0.0.1:5173
+  - http://localhost:5173
+  - http://127.0.0.1:5173
   allow_methods:
-    - "*"
+  - '*'
   allow_headers:
-    - "*"
+  - '*'
