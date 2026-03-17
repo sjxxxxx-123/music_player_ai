@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 import yaml
 
-from app.core.config import DEFAULT_CONFIG_PATH, load_settings, reload_settings_inplace, settings
+from app.core.config import BASE_DIR, DEFAULT_CONFIG_PATH, load_settings, reload_settings_inplace, settings
 from app.schemas.system_settings import (
     EmbeddingModelItem,
     EmbeddingModelPatch,
@@ -38,10 +39,53 @@ def _validate_and_persist(candidate: dict[str, Any]) -> None:
     reload_settings_inplace()
 
 
+logger = logging.getLogger(__name__)
+
+
 def _ensure_models_node(data: dict[str, Any]) -> dict[str, Any]:
     models = data.setdefault("models", {})
     models.setdefault("embedding_models", [])
     return models
+
+
+def _resolve_path(raw_path: str) -> Path:
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = (BASE_DIR / p).resolve()
+    return p
+
+
+def _validate_local_model(name: str, path: str, declared_dimension: int | None) -> None:
+    """校验本地模型路径存在，并在声明了维度时验证实际维度是否匹配。"""
+    resolved = _resolve_path(path)
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(
+            f"模型路径不存在或不是目录: {resolved}\n"
+            "请确认路径正确，或先将模型文件放到该目录下再添加。"
+        )
+
+    if declared_dimension is None:
+        return  # 未声明维度时只校验路径，不加载模型
+
+    try:
+        import torch
+        from sentence_transformers import SentenceTransformer
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info(f"[validate] 加载本地模型以验证维度: {resolved}")
+        model = SentenceTransformer(model_name_or_path=str(resolved), device=device)
+        test_vec = model.encode(["test"], normalize_embeddings=True, convert_to_numpy=True)
+        actual_dim = test_vec.shape[1]
+        if actual_dim != declared_dimension:
+            raise ValueError(
+                f"填写的维度 {declared_dimension} 与模型实际维度 {actual_dim} 不符，"
+                f"请将 dimension 修改为 {actual_dim}。"
+            )
+        logger.info(f"[validate] 维度验证通过: {name}, dimension={actual_dim}")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"模型加载校验失败 ({name}): {exc}") from exc
 
 
 def list_embedding_models() -> list[EmbeddingModelItem]:
@@ -78,6 +122,10 @@ def create_embedding_model(payload: EmbeddingModelItem) -> list[EmbeddingModelIt
     if any(str(item.get("name", "")).strip() == payload.name for item in items):
         raise ValueError("Embedding 模型名称已存在")
 
+    # local 模型：校验路径存在且维度正确
+    if payload.backend.lower().strip() == "local":
+        _validate_local_model(payload.name, payload.path, payload.dimension)
+
     items.append(payload.model_dump())
     models["embedding_models"] = items
 
@@ -96,6 +144,18 @@ def update_embedding_model(name: str, patch: EmbeddingModelPatch) -> list[Embedd
         if str(item.get("name", "")).strip() != name:
             continue
         item.update(patch_data)
+
+        # 如果涉及 local 模型的路径或维度变更，重新校验
+        merged_backend = str(item.get("backend", "local")).lower().strip()
+        if merged_backend == "local" and (
+            "path" in patch_data or "dimension" in patch_data
+        ):
+            _validate_local_model(
+                name,
+                item["path"],
+                item.get("dimension"),
+            )
+
         changed = True
         break
 

@@ -11,7 +11,7 @@ security:
   access_token_expire_minutes: 120
 models:
   model_root_path: ./models
-  default_embedding_model: qwen-text-embedding-v2
+  default_embedding_model: bge-base-zh-v1.5
   embedding_models:
   - name: bge-base-zh-v1.5
     path: ./app/schemas/local_models/models--BAAI--bge-base-zh-v1.5/snapshots/f03589ceff5aac7111bd60cfc7d497ca17ecac65
