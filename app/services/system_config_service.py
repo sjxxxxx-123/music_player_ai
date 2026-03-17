@@ -92,23 +92,55 @@ def list_embedding_models() -> list[EmbeddingModelItem]:
     return [EmbeddingModelItem.model_validate(item.model_dump()) for item in settings.models.embedding_models]
 
 
+def _resolve_discover_model_path(model_dir: Path) -> Path:
+    """Return a loadable model path; for HF cache dirs, prefer snapshots/<hash>."""
+    if not model_dir.name.startswith("models--"):
+        return model_dir
+
+    snapshots_dir = model_dir / "snapshots"
+    if not snapshots_dir.exists() or not snapshots_dir.is_dir():
+        return model_dir
+
+    snapshot_candidates = [p for p in snapshots_dir.iterdir() if p.is_dir()]
+    if not snapshot_candidates:
+        return model_dir
+
+    # Prefer the most recently modified snapshot if multiple hashes exist.
+    snapshot_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return snapshot_candidates[0]
+
+
 def discover_local_embedding_models() -> list[dict[str, Any]]:
-    root = Path(settings.models.model_root_path)
-    if not root.is_absolute():
-        root = (Path(__file__).resolve().parents[2] / root).resolve()
+    # 每次都直接读 YAML，不依赖内存缓存，确保改完配置文件后立即生效
+    raw = _load_raw_config()
+    raw_path = (raw.get("models") or {}).get("model_root_path") or settings.models.model_root_path
+
+    root = _resolve_path(raw_path)
 
     if not root.exists() or not root.is_dir():
+        logger.warning(f"discover: model_root_path 目录不存在: {root}")
         return []
+
+    # 已注册路径集合，用于标记是否已注册。
+    registered_paths: set[str] = set()
+    for item in settings.models.embedding_models:
+        try:
+            registered_paths.add(str(_resolve_path(item.path)))
+        except Exception:
+            continue
 
     items: list[dict[str, Any]] = []
     for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
         if not child.is_dir():
             continue
+
+        resolved_model_path = _resolve_discover_model_path(child)
         items.append(
             {
                 "name": child.name,
-                "path": str(child),
+                "path": str(resolved_model_path),
                 "description": "自动发现的本地模型目录",
+                "is_registered": str(resolved_model_path.resolve()) in registered_paths,
             }
         )
     return items

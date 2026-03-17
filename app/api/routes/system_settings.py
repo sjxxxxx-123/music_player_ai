@@ -34,7 +34,7 @@ def get_embedding_models(_: object = Depends(admin_required)) -> list[EmbeddingM
 
 
 @router.get("/embedding-models/discover")
-def discover_embedding_models(_: object = Depends(admin_required)) -> dict[str, list[dict[str, str]]]:
+def discover_embedding_models(_: object = Depends(admin_required)) -> dict[str, list[dict[str, object]]]:
     return {"items": discover_local_embedding_models()}
 
 

@@ -10,7 +10,7 @@ security:
   jwt_algorithm: HS256
   access_token_expire_minutes: 120
 models:
-  model_root_path: ./models
+  model_root_path: ./app/schemas/local_models
   default_embedding_model: bge-base-zh-v1.5
   embedding_models:
   - name: bge-base-zh-v1.5
