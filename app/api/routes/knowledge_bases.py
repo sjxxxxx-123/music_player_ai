@@ -2,13 +2,15 @@ from mimetypes import guess_type
 from datetime import datetime
 from typing import Literal, List
 from pathlib import Path
+import yaml
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.config import settings
+from app.core.config import BASE_DIR
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.knowledge_base import (
@@ -22,6 +24,9 @@ from app.schemas.knowledge_base import (
     KnowledgeBaseDeleteResponse,
     KnowledgeBaseListQuery,
     KnowledgeBaseRead,
+    PinnedKBSyncResponse,
+    SourcesYamlUpdateRequest,
+    SourcesYamlUpdateResponse,
     KnowledgeBaseUpdate,
     VectorJobRead,
     VectorReindexRequest,
@@ -39,10 +44,13 @@ from app.services.knowledge_base_service import (
     clone_knowledge_base,
     create_knowledge_base,
     delete_knowledge_base,
+    ensure_pinned_knowledge_base,
+    get_knowledge_base_read,
     get_document_for_user,
     list_knowledge_bases,
     update_knowledge_base,
 )
+from app.services.pinned_kb_ingestion_service import sync_pinned_kb_from_sources
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -77,6 +85,7 @@ def create_kb(
     )
 
 
+@router.get("", response_model=list[KnowledgeBaseRead], include_in_schema=False)
 @router.get("/", response_model=list[KnowledgeBaseRead])
 def list_kb(
     name: str | None = Query(default=None, description="按名称模糊筛选"),
@@ -106,6 +115,99 @@ def list_kb(
         current_role=current_user.role,
         query=query,
     )
+
+
+@router.get("/pinned/sources-yaml", response_class=PlainTextResponse)
+def get_pinned_sources_yaml(
+    current_user: User = Depends(get_current_user),
+) -> PlainTextResponse:
+    path = BASE_DIR / "config" / "sources.yaml"
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="sources.yaml 不存在")
+    return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/yaml; charset=utf-8")
+
+
+@router.put("/pinned/sources-yaml", response_model=SourcesYamlUpdateResponse)
+def update_pinned_sources_yaml(
+    payload: SourcesYamlUpdateRequest,
+    current_user: User = Depends(get_current_user),
+) -> SourcesYamlUpdateResponse:
+    """更新 sources.yaml 配置文件（在线编辑保存）"""
+    path = BASE_DIR / "config" / "sources.yaml"
+    
+    # 验证YAML格式（但允许内容为空或注释）
+    try:
+        yaml.safe_load(payload.content)
+    except yaml.YAMLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"YAML 格式错误: {str(exc)}"
+        ) from exc
+    
+    # 创建备份文件
+    backup_path = None
+    if path.exists():
+        from datetime import datetime as dt
+        timestamp = dt.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = path.parent / f"sources.yaml.backup.{timestamp}"
+        try:
+            backup_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"创建备份失败: {str(exc)}"
+            ) from exc
+    
+    # 保存新内容
+    try:
+        path.write_text(payload.content, encoding="utf-8")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"保存文件失败: {str(exc)}"
+        ) from exc
+    
+    return SourcesYamlUpdateResponse(
+        success=True,
+        message="sources.yaml 已成功更新" + (f"，备份保存到 {backup_path.name}" if backup_path else ""),
+        backup_path=str(backup_path) if backup_path else None,
+        file_path=str(path),
+        content_length=len(payload.content),
+        saved_at=datetime.now().isoformat(),
+    )
+
+
+@router.post("/pinned/ensure", response_model=KnowledgeBaseRead)
+def ensure_pinned_kb(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> KnowledgeBaseRead:
+    kb = ensure_pinned_knowledge_base(db, owner=current_user)
+    read_model = get_knowledge_base_read(db, kb_id=kb.id, current_user=current_user)
+    if read_model is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="置顶知识库不存在")
+    return read_model
+
+
+@router.post("/pinned/sync", response_model=PinnedKBSyncResponse)
+def sync_pinned_kb(
+    config_path: str | None = Query(default=None, description="sources.yaml 路径，默认 config/sources.yaml"),
+    index_mode: Literal["all", "vector", "keyword"] = Query(default="all", description="索引刷新模式"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PinnedKBSyncResponse:
+    try:
+        payload = sync_pinned_kb_from_sources(
+            db,
+            owner=current_user,
+            config_path=config_path,
+            index_mode=index_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"同步失败: {exc}") from exc
+    return PinnedKBSyncResponse.model_validate(payload)
 
 
 @router.patch("/{knowledge_base_id}", response_model=KnowledgeBaseRead)

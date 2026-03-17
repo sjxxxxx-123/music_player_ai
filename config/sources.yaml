@@ -1,0 +1,86 @@
+sources:
+  - id: music_domain_docs
+    type: filesystem
+    enabled: true
+    paths:
+      - data/pinned_sources/docs/**/*.md
+      - data/pinned_sources/README.md
+
+  - id: recommendation_cases_csv
+    type: csv
+    enabled: true
+    path: data/pinned_sources/tabular/recommendation_cases.csv
+    row_template: "在{scene}场景下，如果用户偏好{mood}情绪、{language}语种、{style}风格，并参考歌手{seed_artist}，则推荐策略是：{recommendation_logic}。可优先参考歌手：{sample_artists}。"
+
+  - id: song_profile_catalog_csv
+    type: csv
+    enabled: true
+    path: data/pinned_sources/tabular/song_profile_catalog.csv
+    row_template: "歌曲《{song_name}》由{artist}演唱，语种是{language}，风格偏{style}，情绪偏{mood}，适合{scene}场景，节奏为{tempo}，推荐理由：{recommendation_reason}。"
+
+  - id: music_product_docs
+    type: filesystem
+    enabled: true
+    paths:
+      - README.md
+      - Program.md
+      - docs/**/*.md
+
+  - id: music_reference_pages
+    type: url
+    enabled: false
+    urls:
+      - https://example.com/music-trends
+      - https://example.com/playlist-guide
+    timeout_seconds: 20
+
+  - id: music_team_confluence
+    type: confluence
+    enabled: false
+    base_url: https://your-domain.atlassian.net
+    page_ids:
+      - "123456"
+      - "123457"
+    auth:
+      email_env: CONFLUENCE_EMAIL
+      token_env: CONFLUENCE_API_TOKEN
+
+  - id: music_ops_repo
+    type: git
+    enabled: false
+    repo_url: https://github.com/owner/repo.git
+    branch: main
+    include_globs:
+      - "**/*.md"
+      - "**/*.txt"
+      - "**/*.rst"
+
+cleaning:
+  steps:
+    - type: regex_replace
+      column: content
+      pattern: "(?im)^\\s*(watermark|页眉|页脚|版权所有|仅供内部).*$"
+      repl: ""
+
+    - type: regex_replace
+      column: content
+      pattern: "\\s+"
+      repl: " "
+
+    - type: fillna
+      value: ""
+
+    - type: drop_duplicates
+      subset:
+        - content
+
+    - type: custom
+      function: app.services.ingestion_custom.default_cleanup
+
+chunking:
+  strategy: semantic
+  chunk_size: 500
+  chunk_overlap: 50
+
+indexing:
+  keyword_sqlite_path: data/keyword/search_index.sqlite3
