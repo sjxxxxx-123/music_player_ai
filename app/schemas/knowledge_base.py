@@ -113,6 +113,32 @@ class DocumentDeleteResponse(BaseModel):
     success: bool
 
 
+class VectorJobRead(BaseModel):
+    job_id: str
+    job_type: str
+    status: Literal["pending", "running", "success", "failed"]
+    progress: int = Field(default=0, ge=0, le=100)
+    message: str
+    error: str | None = None
+    requested_by: int
+    payload: dict = Field(default_factory=dict)
+    result: dict = Field(default_factory=dict)
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+
+
+class VectorReindexRequest(BaseModel):
+    knowledge_base_id: int
+    document_id: int | None = None
+
+
+class AsyncUploadAccepted(BaseModel):
+    accepted: bool = True
+    mode: Literal["async"] = "async"
+    job: VectorJobRead
+
+
 class PinnedKBSyncResponse(BaseModel):
     knowledge_base_id: int
     knowledge_base_name: str

@@ -134,6 +134,7 @@ Environment variables (in `.env`):
 ## API Docs
 
 - API reference markdown file: `docs/API_REFERENCE.md`
+- Vector job quickstart guide: `docs/VECTOR_JOB_QUICKSTART.md`
 - Generate or refresh docs:
    ```bash
    d:/桌面/code/music_player_ai_python/.venv/Scripts/python.exe scripts/generate_api_docs.py
