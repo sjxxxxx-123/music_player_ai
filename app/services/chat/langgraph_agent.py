@@ -414,6 +414,67 @@ def _should_route_to_composition(*, question: str, creator_mode: str | None) -> 
     return is_composition_request(question)
 
 
+def _answer_without_kb_sources(
+    state: AgentState,
+    *,
+    question: str,
+    reason: str,
+) -> AgentState:
+    state["tool_calls"] = []
+    state["citations"] = []
+    state["sources"] = []
+    state["top_similarity_score"] = None
+    if state.get("knowledge_bases"):
+        state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
+    else:
+        state["searched_knowledge_base_ids"] = []
+
+    creator_mode = state.get("creator_mode")
+    if creator_mode == "lyric":
+        system_prompt = "你是作词助手。先说明知识库未命中，再给出可直接使用的歌词与结构建议，使用 Markdown。"
+        title = "## 作词建议"
+    elif creator_mode == "compose":
+        system_prompt = "你是作曲助手。先说明知识库未命中，再给出可执行的作曲方案（和弦/结构/节奏建议），使用 Markdown。"
+        title = "## 作曲建议"
+    else:
+        system_prompt = "你是智能助手。先简要说明知识库未命中，再给出准确、简洁的回答，使用 Markdown。"
+        title = "## 回答"
+
+    prompt = [{"role": "system", "content": system_prompt}]
+    for item in state["history"][-12:]:
+        prompt.append({"role": item.role, "content": item.content})
+    prompt.append(
+        {
+            "role": "user",
+            "content": f"用户问题：{question}\n\n检索状态：{reason}\n请给出最终回答。",
+        }
+    )
+
+    try:
+        answer = llm_gateway.generate(
+            prompt,
+            model=state["model"],
+            temperature=state["temperature"],
+            timeout_seconds=state["answer_generation_timeout_seconds"],
+        )
+    except Exception:
+        answer = "知识库未命中，且当前大模型回答失败，请稍后重试。"
+
+    state["answer_markdown"] = _build_markdown_with_followups(
+        f"{title}\n{answer}",
+        (
+            [
+                "要不要我换一组关键词再检索一次？",
+                "是否只限定在某个文档中回答？",
+                "需要我给一个更简短版本吗？",
+            ]
+            if state["enable_followup_guidance"]
+            else []
+        ),
+    )
+    return state
+
+
 def _build_followups(
     question: str,
     sources: list[SourceItem],
@@ -653,6 +714,19 @@ def _intent_node(state: AgentState) -> AgentState:
     elif creator_mode == "compose" and resolved_intent == "general_chat":
         resolved_intent = "knowledge_query" if state["knowledge_bases"] else "general_chat"
 
+    # 显式知识库方向词：无论路由结果如何，强制走知识库检索
+    _KB_SIGNAL_KEYWORDS = [
+        "从知识库", "知识库中", "文档中", "资料中", "上传的文件",
+        "上传文件", "根据文档", "知识库里", "文件中",
+    ]
+    question_lc = state["corrected_question"].lower()
+    if (
+        creator_mode is None
+        and bool(state["knowledge_bases"])
+        and any(kw in question_lc for kw in _KB_SIGNAL_KEYWORDS)
+    ):
+        resolved_intent = "knowledge_query"
+
     # If client explicitly provides tools, bias to tool_use for deterministic
     # OpenAI-style tool calling semantics.
     openai_tools = _resolve_openai_tools(state)
@@ -688,6 +762,11 @@ def _intent_node(state: AgentState) -> AgentState:
             )
             if has_netease_tool:
                 resolved_intent = "tool_use"
+
+    # 统一策略：只要存在可检索知识库，普通问答一律先走 knowledge_query。
+    # tool_use / pandas_analyzer / 管理类意图保持原样。
+    if bool(state["knowledge_bases"]) and resolved_intent == "general_chat":
+        resolved_intent = "knowledge_query"
 
     state["intent"] = resolved_intent
     state["recognized_intent"] = result.intent
@@ -729,41 +808,11 @@ def _knowledge_node(state: AgentState) -> AgentState:
     state["rewritten_query"] = rewritten
 
     if not state["knowledge_bases"]:
-        if _should_route_to_composition(question=question, creator_mode=creator_mode):
-            composition_answer, _ = _build_composition_chat_answer(question, [])
-            state["tool_calls"] = []
-            state["citations"] = []
-            state["sources"] = []
-            state["top_similarity_score"] = None
-            state["searched_knowledge_base_ids"] = []
-            state["answer_markdown"] = _build_markdown_with_followups(
-                composition_answer,
-                (
-                    [
-                        "要不要我再给你 2 套偏抒情的副歌方案？",
-                        "你希望我按男声还是女声音域给旋律建议？",
-                        "需要我把 8 小节扩写成主歌-预副歌-副歌结构吗？",
-                    ]
-                    if state["enable_followup_guidance"]
-                    else []
-                ),
-            )
-            return state
-
-        state["tool_calls"] = []
-        state["citations"] = []
-        state["sources"] = []
-        state["top_similarity_score"] = None
-        state["searched_knowledge_base_ids"] = []
-        state["answer_markdown"] = _build_markdown_with_followups(
-            "## 回答\n当前没有可检索的知识库，请先创建或选择有权限的知识库。",
-            [
-                "如何选择正确的知识库？",
-                "如何上传文档到知识库？",
-                "知识库检索阈值该如何设置？",
-            ],
+        return _answer_without_kb_sources(
+            state,
+            question=question,
+            reason="当前没有可检索知识库。",
         )
-        return state
 
     try:
         sources = run_with_timeout(
@@ -794,26 +843,21 @@ def _knowledge_node(state: AgentState) -> AgentState:
                 message="知识检索超时，请稍后重试或缩小检索范围。",
             )
     except OperationTimeoutError:
-        state["tool_calls"] = []
-        state["citations"] = []
-        state["sources"] = []
-        state["top_similarity_score"] = None
-        state["answer_markdown"] = _build_markdown_with_followups(
-            "## 回答\n知识检索超时，请稍后重试，或减少知识库范围/降低问题复杂度。",
-            (
-                [
-                    "只查询一个知识库再试一次",
-                    "把问题拆成更短的子问题",
-                    "调低 top_k 或缩小文档过滤范围",
-                ]
-                if state["enable_followup_guidance"]
-                else []
-            ),
+        return _answer_without_kb_sources(
+            state,
+            question=question,
+            reason="知识库检索超时，已回退到大模型回答。",
         )
-        return state
     state["sources"] = sources
     state["top_similarity_score"] = max((item.score for item in sources), default=None)
     state["searched_knowledge_base_ids"] = [item.id for item in state["knowledge_bases"]]
+
+    if not sources:
+        return _answer_without_kb_sources(
+            state,
+            question=question,
+            reason="知识库中未检索到足够相关的内容。",
+        )
 
     if _should_route_to_composition(question=question, creator_mode=creator_mode):
         composition_answer, has_demo = _build_composition_chat_answer(question, sources)
@@ -835,24 +879,6 @@ def _knowledge_node(state: AgentState) -> AgentState:
         state["answer_markdown"] = _build_markdown_with_followups(
             composition_answer + source_section,
             followups if state["enable_followup_guidance"] else [],
-        )
-        return state
-
-    if not sources:
-        state["tool_calls"] = []
-        state["citations"] = []
-        state["top_similarity_score"] = None
-        state["answer_markdown"] = _build_markdown_with_followups(
-            f"## 回答\n{settings.dialogue.kb_fallback_message}",
-            (
-                [
-                    "能帮我重写查询以提高召回吗？",
-                    "阈值设置为多少更合适？",
-                    "如何查看知识库中的原始文档？",
-                ]
-                if state["enable_followup_guidance"]
-                else []
-            ),
         )
         return state
 
@@ -1275,6 +1301,18 @@ def _general_node(state: AgentState) -> AgentState:
     state["tool_calls"] = []
     user_prompt = state["original_question"] or state["corrected_question"]
     creator_mode = state.get("creator_mode")
+
+    # 若有知识库且非创作模式，先尝试知识库检索
+    # （防止路由误判为 general_chat 导致跳过 KB）
+    if (
+        creator_mode is None
+        and bool(state.get("knowledge_bases"))
+        and not _should_route_to_composition(question=user_prompt, creator_mode=creator_mode)
+    ):
+        kb_state = _knowledge_node(state)
+        if kb_state.get("sources"):
+            return kb_state
+        # KB 无结果，继续走通用生成
 
     if creator_mode == "lyric":
         prompt = [
