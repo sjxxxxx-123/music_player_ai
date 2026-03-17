@@ -21,6 +21,9 @@ class KnowledgeBaseRead(BaseModel):
     owner_name: str
     department: str | None
     status: Literal["active", "archived", "deleted"]
+    retrieval_enabled: bool = True
+    is_pinned: bool = False
+    scope: str | None = None
     embedding_model_name: str
     chroma_collection_name: str
     document_count: int = 0
@@ -48,6 +51,8 @@ class KnowledgeBaseUpdate(BaseModel):
     owner_name: str | None = Field(default=None, max_length=80)
     embedding_model_name: str | None = None
     status: Literal["active", "archived"] | None = None
+    retrieval_enabled: bool | None = None
+    is_pinned: bool | None = None
 
 
 class KnowledgeBaseDeleteResponse(BaseModel):
@@ -106,3 +111,33 @@ class DocumentRead(BaseModel):
 class DocumentDeleteResponse(BaseModel):
     document_id: int
     success: bool
+
+
+class PinnedKBSyncResponse(BaseModel):
+    knowledge_base_id: int
+    knowledge_base_name: str
+    config_path: str
+    index_mode: Literal["all", "vector", "keyword"]
+    extracted_rows: int
+    cleaned_rows: int
+    chunk_count: int
+    vector_chunks: int
+    keyword_chunks: int
+    cleaning_logs: list[str] = Field(default_factory=list)
+    chunk_strategy: str
+    chunk_size: int
+    chunk_overlap: int
+    indexed_at: str
+
+
+class SourcesYamlUpdateRequest(BaseModel):
+    content: str = Field(description="sources.yaml 的完整内容")
+
+
+class SourcesYamlUpdateResponse(BaseModel):
+    success: bool
+    message: str
+    backup_path: str | None = None
+    file_path: str
+    content_length: int
+    saved_at: str

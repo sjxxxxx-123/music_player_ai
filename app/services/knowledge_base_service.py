@@ -71,7 +71,23 @@ def _default_kb_meta(*, owner_name: str = "") -> dict:
         "owner_name": owner_name,
         "status": "active",
         "deleted_at": None,
+        "retrieval_enabled": True,
+        "is_pinned": False,
+        "scope": "general",
     }
+
+
+def _meta_bool(meta: dict, key: str, *, default: bool) -> bool:
+    value = meta.get(key)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return default
 
 
 def _load_kb_meta(kb_id: int, *, owner_name: str = "") -> dict:
@@ -154,6 +170,9 @@ def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, includ
     status = str(meta.get("status") or "active")
     if status not in {"active", "archived", "deleted"}:
         status = "active"
+    retrieval_enabled = _meta_bool(meta, "retrieval_enabled", default=True)
+    is_pinned = _meta_bool(meta, "is_pinned", default=False)
+    scope = str(meta.get("scope") or "general")
 
     return KnowledgeBaseRead(
         id=kb.id,
@@ -163,6 +182,9 @@ def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, includ
         owner_name=owner_name,
         department=meta.get("department"),
         status=status,  # type: ignore[arg-type]
+        retrieval_enabled=retrieval_enabled,
+        is_pinned=is_pinned,
+        scope=scope,
         embedding_model_name=kb.embedding_model_name,
         chroma_collection_name=kb.chroma_collection_name,
         document_count=document_count,
@@ -326,12 +348,36 @@ def update_knowledge_base(
             meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
         elif meta.get("deleted_at"):
             meta["deleted_at"] = None
+    if "retrieval_enabled" in patch and patch["retrieval_enabled"] is not None:
+        meta["retrieval_enabled"] = bool(patch["retrieval_enabled"])
+    if "is_pinned" in patch and patch["is_pinned"] is not None:
+        meta["is_pinned"] = bool(patch["is_pinned"])
+        if meta["is_pinned"]:
+            meta["scope"] = "pinned"
+            meta["retrieval_enabled"] = True
+        elif str(meta.get("scope") or "") == "pinned":
+            meta["scope"] = "general"
 
     _save_kb_meta(kb.id, meta)
     db.add(kb)
     db.commit()
     db.refresh(kb)
 
+    count_map = _document_count_map(db, [kb.id])
+    return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
+
+
+def get_knowledge_base_read(
+    db: Session,
+    *,
+    kb_id: int,
+    current_user: User,
+) -> KnowledgeBaseRead | None:
+    kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
+    if kb is None:
+        return None
+    owner_name = getattr(kb.owner, "username", "") if kb.owner is not None else ""
+    meta = _load_kb_meta(kb.id, owner_name=owner_name)
     count_map = _document_count_map(db, [kb.id])
     return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
 
@@ -612,6 +658,54 @@ def ensure_conversation_knowledge_base(
             "scope": "conversation",
             "conversation_id": conversation_id,
             "status": "active",
+            "deleted_at": None,
+            "retrieval_enabled": True,
+            "is_pinned": False,
+        }
+    )
+    _save_kb_meta(kb.id, meta)
+    return kb
+
+
+def ensure_pinned_knowledge_base(
+    db: Session,
+    *,
+    owner: User,
+    name: str | None = None,
+) -> KnowledgeBase:
+    """确保用户存在一个置顶知识库（用于默认检索）。"""
+    rows = list(db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == owner.id)).all())
+    for row in rows:
+        meta = _load_kb_meta(row.id, owner_name=owner.username)
+        status = str(meta.get("status") or "active").lower()
+        if status == "deleted":
+            continue
+        if _meta_bool(meta, "is_pinned", default=False):
+            return row
+
+    kb_name = (name or "置顶知识库").strip() or "置顶知识库"
+    created = create_knowledge_base(
+        db,
+        KnowledgeBaseCreate(
+            name=kb_name,
+            description="系统默认置顶知识库（可配置启用/禁用默认检索）",
+            owner_name=owner.username,
+        ),
+        owner_id=owner.id,
+        owner_name=owner.username,
+    )
+
+    kb = db.get(KnowledgeBase, created.id)
+    if kb is None:
+        raise ValueError("置顶知识库创建失败")
+
+    meta = _load_kb_meta(kb.id, owner_name=owner.username)
+    meta.update(
+        {
+            "scope": "pinned",
+            "status": "active",
+            "is_pinned": True,
+            "retrieval_enabled": True,
             "deleted_at": None,
         }
     )
