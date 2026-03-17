@@ -59,6 +59,22 @@ class IntentRecognizer:
             except Exception:
                 pass
 
+        # 0) 显式知识库方向词 —— 最高优先级规则。
+        kb_signal_keywords = [
+            "从知识库",
+            "知识库中",
+            "文档中",
+            "资料中",
+            "上传的文件",
+            "上传文件",
+            "按文档",
+            "根据知识库",
+            "知识库里",
+            "文件中",
+        ]
+        if any(k in question_lc for k in kb_signal_keywords):
+            return IntentResult(intent="knowledge_query", confidence=0.99, source="rule")
+
         # 2) Rule fallback.
         kb_manage_keywords = [
             "新增知识库",
@@ -129,7 +145,8 @@ class IntentRecognizer:
                         "knowledge_base_management、system_help、pandas_analyzer。"
                         f"可用条件：has_kb={has_kb}, has_dataset={has_dataset}。"
                         "如果用户提到运行分析/执行工具/代码，优先 tool_use；"
-                        "如果是知识检索问答优先 knowledge_query。"
+                        "如果是知识检索、信息查询或介绍类问题，且 has_kb=True，优先 knowledge_query；"
+                        "general_chat 仅用于闲聊或无法归类的请求。"
                     ),
                 },
                 {"role": "user", "content": question},
@@ -173,6 +190,10 @@ class IntentRecognizer:
             return "general_chat"
         if value == "knowledge_query" and not has_kb:
             return "general_chat"
+        # 有知识库时 general_chat 与规则回退一致，改为 knowledge_query
+        # （知识库QA平台的默认行为：有文档则先查文档）
+        if value == "general_chat" and has_kb:
+            return "knowledge_query"
         return value  # type: ignore[return-value]
 
 

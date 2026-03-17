@@ -5,9 +5,12 @@
 """
 from __future__ import annotations
 
+import importlib
+import json
 import hashlib
 import io
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +23,7 @@ from fastapi import UploadFile
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 try:
@@ -46,15 +50,34 @@ _embedding_model = None
 _embedding_model_type = None
 
 
+def _resolve_local_model_path() -> Path | None:
+    """解析本地 embedding 模型路径，兼容新旧目录结构。"""
+    configured_root = Path(settings.models.model_root_path)
+    if not configured_root.is_absolute():
+        configured_root = (BASE_DIR / configured_root).resolve()
+
+    default_model = settings.models.default_embedding_model
+    legacy_root = Path(__file__).resolve().parent.parent / "schemas" / "local_models"
+    candidates = [
+        configured_root / default_model,
+        configured_root,
+        configured_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
+        legacy_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
+    ]
+
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
 def _try_load_local_model():
     """尝试加载本地 BGE Embedding 模型"""
     global _embedding_model, _embedding_model_type
     try:
-        base_dir = Path(__file__).resolve().parent.parent / "schemas"
-        model_path = base_dir / "local_models" / "models--BAAI--bge-base-zh-v1.5" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65"
-
-        if not model_path.exists():
-            logger.warning(f"本地模型路径不存在: {model_path}")
+        model_path = _resolve_local_model_path()
+        if model_path is None:
+            logger.warning("本地 embedding 模型路径不存在（已检查 config.models.model_root_path 与 legacy 路径）")
             return False
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -64,7 +87,7 @@ def _try_load_local_model():
         _embedding_model = SentenceTransformer(
             model_name_or_path=str(model_path),
             device=device,
-            cache_folder=str(base_dir / "local_models")
+            cache_folder=str((BASE_DIR / settings.models.model_root_path).resolve())
         )
         _embedding_model_type = "local_bge"
         logger.info("✅ 本地 BGE 模型加载成功")
@@ -80,8 +103,15 @@ def _try_load_qwen_model():
     try:
         from langchain_community.embeddings import DashScopeEmbeddings
 
+        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY")
+        if not api_key:
+            raise ValueError("未配置 DASHSCOPE_API_KEY 或 QWEN_API_KEY")
+
         logger.info("尝试加载千问模型")
-        _embedding_model = DashScopeEmbeddings(model="text-embedding-v2")
+        _embedding_model = DashScopeEmbeddings(
+            model="text-embedding-v2",
+            dashscope_api_key=api_key,
+        )
         _embedding_model_type = "qwen"
         logger.info("✅ 千问模型加载成功")
         return True
@@ -121,7 +151,12 @@ _CHUNK_OVERLAP = 50
 # ---------------------------------------------------------------------------
 
 def _ext(filename: str) -> str:
-    return Path(filename).suffix.lower().lstrip(".")
+    raw = Path(filename).suffix.lower().lstrip(".")
+    aliases = {
+        "docs": "docx",
+        "xslx": "xlsx",
+    }
+    return aliases.get(raw, raw)
 
 
 def _validate_upload(file: UploadFile) -> None:
@@ -136,6 +171,12 @@ def _validate_upload(file: UploadFile) -> None:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _scoped_content_hash(data: bytes, kb_id: int) -> str:
+    """基于内容 + KB 作用域生成哈希，避免跨 KB 冲突。"""
+    seed = data + f"\nkb:{kb_id}".encode("utf-8")
+    return hashlib.sha256(seed).hexdigest()
 
 
 def _save_file(kb_id: int, filename: str, data: bytes) -> Path:
@@ -171,7 +212,7 @@ def _load_document_with_langchain(file_path: str, ext: str) -> str:
 
         if ext == "pdf":
             loader = PyMuPDFLoader(file_path=file_path)
-        elif ext in ["docx", "docs"]:
+        elif ext == "docx":
             loader = Docx2txtLoader(file_path=file_path)
         elif ext in {"txt", "md"}:
             loader = TextLoader(file_path=file_path, encoding="utf-8")
@@ -205,6 +246,90 @@ def _load_document_with_langchain(file_path: str, ext: str) -> str:
         return None
 
 
+def _parse_text_file(file_path: str) -> str:
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def _parse_json_file(file_path: str) -> str:
+    raw = _parse_text_file(file_path)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _parse_csv_file(file_path: str) -> str:
+    import pandas as pd
+
+    try:
+        df = pd.read_csv(file_path, dtype=str, encoding="utf-8")
+    except UnicodeDecodeError:
+        df = pd.read_csv(file_path, dtype=str, encoding="gb18030")
+
+    if df.empty:
+        return ""
+    return df.fillna("").to_csv(index=False)
+
+
+def _parse_xlsx_file(file_path: str) -> str:
+    import pandas as pd
+
+    sheets = pd.read_excel(file_path, sheet_name=None, dtype=str)
+    parts: list[str] = []
+    for sheet_name, df in sheets.items():
+        if df is None or df.empty:
+            continue
+        parts.append(f"## Sheet: {sheet_name}")
+        parts.append(df.fillna("").to_csv(index=False))
+
+    return "\n\n".join(parts)
+
+
+def _parse_pdf_file(file_path: str) -> str:
+    try:
+        PdfReader = importlib.import_module("pypdf").PdfReader
+    except ImportError as exc:
+        raise ImportError("解析 PDF 需要依赖 pypdf，请先安装：pip install pypdf") from exc
+
+    reader = PdfReader(file_path)
+    parts: list[str] = []
+    for idx, page in enumerate(reader.pages, start=1):
+        try:
+            content = (page.extract_text() or "").strip()
+        except Exception as exc:
+            logger.warning(f"PDF 第 {idx} 页提取失败: {str(exc)}")
+            continue
+        if content:
+            parts.append(content)
+
+    return "\n\n".join(parts)
+
+
+def _parse_docx_file(file_path: str) -> str:
+    try:
+        DocxDocument = importlib.import_module("docx").Document
+    except ImportError as exc:
+        raise ImportError("解析 DOCX 需要依赖 python-docx，请先安装：pip install python-docx") from exc
+
+    doc = DocxDocument(file_path)
+    parts: list[str] = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells if cell.text and cell.text.strip()]
+            if cells:
+                parts.append(" | ".join(cells))
+
+    return "\n".join(parts)
+
+
+def _parse_symbolic_file(file_path: str, filename: str) -> str:
+    data = Path(file_path).read_bytes()
+    return extract_symbolic_music_text(filename, data)
+
+
 def parse_document(file_path: str, filename: str) -> str:
     """根据扩展名分派解析器，返回纯文本。"""
     ext = _ext(filename)
@@ -218,27 +343,41 @@ def parse_document(file_path: str, filename: str) -> str:
 
         logger.warning("langchain 加载器不可用，使用备用解析方法")
 
-        # 备用方法：直接读取文本文件
-        if ext in {"txt", "md", "csv"}:
+        # 备用方法
+        if ext in {"txt", "md"}:
             logger.info("备用方法：解析文本文件")
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                result = f.read()
-            logger.info(f"文本解析完成: 文本长度: {len(result)}")
-            return result
-        elif ext in ["xlsx", "xls"]:
-            logger.info("备用方法：解析Excel文件")
-            try:
-                import pandas as pd
-                df = pd.read_excel(file_path)
-                result = df.to_string(index=False)
-                logger.info(f"Excel解析完成: 文本长度: {len(result)}")
-                return result
-            except Exception as e:
-                logger.warning(f"Excel解析失败: {str(e)}")
-                raise ValueError(f"Excel文件解析失败: {str(e)}")
+            result = _parse_text_file(file_path)
+        elif ext == "json":
+            logger.info("备用方法：解析 JSON 文件")
+            result = _parse_json_file(file_path)
+        elif ext == "csv":
+            logger.info("备用方法：解析 CSV 文件")
+            result = _parse_csv_file(file_path)
+        elif ext == "xlsx":
+            logger.info("备用方法：解析 XLSX 文件")
+            result = _parse_xlsx_file(file_path)
+        elif ext == "pdf":
+            logger.info("备用方法：解析 PDF 文件")
+            result = _parse_pdf_file(file_path)
+        elif ext == "docx":
+            logger.info("备用方法：解析 DOCX 文件")
+            result = _parse_docx_file(file_path)
+        elif ext == "doc":
+            logger.error("当前不支持 .doc（旧版 Word）")
+            raise ValueError("不支持解析文件类型 .doc，请先转换为 .docx")
+        elif is_supported_symbolic_file(filename):
+            logger.info("备用方法：解析符号音乐文件")
+            result = _parse_symbolic_file(file_path, filename)
+        else:
+            logger.error(f"不支持解析文件类型: .{ext}")
+            raise ValueError(f"不支持解析文件类型 .{ext}")
 
-        logger.error(f"不支持解析文件类型: .{ext}")
-        raise ValueError(f"不支持解析文件类型 .{ext}")
+        result = (result or "").strip()
+        if not result:
+            raise ValueError(f"文件 .{ext} 内容为空或无法提取文本")
+
+        logger.info(f"备用解析完成: 文本长度={len(result)}")
+        return result
 
     except Exception as e:
         logger.exception(f"文档解析失败: filename={filename}, error={str(e)}")
@@ -407,8 +546,16 @@ def ingest_text_document(
         raise ValueError("知识库不存在")
 
     hash_seed = f"{dedupe_key or ''}\n{normalized}".encode("utf-8")
-    content_hash = _sha256(hash_seed)
-    existing = db.scalar(select(Document).where(Document.content_hash == content_hash))
+    raw_content_hash = _sha256(hash_seed)
+    content_hash = _scoped_content_hash(hash_seed, kb_id)
+    compatible_hashes = [content_hash, raw_content_hash]
+
+    existing = db.scalar(
+        select(Document).where(
+            Document.knowledge_base_id == kb_id,
+            Document.content_hash.in_(compatible_hashes),
+        )
+    )
     if existing is not None:
         return existing
 
@@ -424,7 +571,20 @@ def ingest_text_document(
         status="processing",
     )
     db.add(doc)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        duplicated = db.scalar(
+            select(Document).where(
+                Document.knowledge_base_id == kb_id,
+                Document.content_hash.in_(compatible_hashes),
+            )
+        )
+        if duplicated is not None:
+            return duplicated
+        raise ValueError("文本入库写入冲突，请稍后重试") from exc
+
     db.refresh(doc)
 
     try:
@@ -489,8 +649,7 @@ async def upload_document(
             logger.error(error_msg)
             raise ValueError(error_msg)
 
-        content_hash = _sha256(data)
-        logger.info(f"文件内容哈希计算完成: hash={content_hash[:16]}...")
+        raw_content_hash = _sha256(data)
 
         # 获取知识库信息（调用方已确保权限）
         kb = db.get(KnowledgeBase, kb_id)
@@ -500,14 +659,63 @@ async def upload_document(
             raise ValueError(error_msg)
         logger.info(f"找到目标知识库: kb_name={kb.name}, chroma_collection={kb.chroma_collection_name}")
 
-        # 拒绝重复文件（仅在同一 KB 内）
+        # 内容哈希按 KB 作用域隔离，避免跨 KB 唯一键冲突；兼容历史 raw hash。
+        content_hash = _scoped_content_hash(data, kb_id)
+        compatible_hashes = [content_hash, raw_content_hash]
+        logger.info(
+            "文件内容哈希计算完成: "
+            f"scoped_hash={content_hash[:16]}..., raw_hash={raw_content_hash[:16]}..."
+        )
+
+        # 拒绝同一 KB 内重复文件（兼容历史哈希）
         existing = db.scalar(
             select(Document).where(
-                Document.content_hash == content_hash,
-                Document.knowledge_base_id == kb_id
+                Document.knowledge_base_id == kb_id,
+                Document.content_hash.in_(compatible_hashes),
             )
         )
         if existing is not None:
+            if existing.status == "error":
+                logger.warning(
+                    "检测到同内容历史文档状态为 error，执行重建索引: "
+                    f"doc_id={existing.id}, kb_id={kb_id}"
+                )
+
+                saved_path = _save_file(kb_id, file.filename or "document", data)
+                raw_text = parse_document(str(saved_path), file.filename or "document")
+
+                existing.title = Path(file.filename or "document").stem
+                existing.file_path = str(saved_path)
+                existing.content_hash = content_hash
+                existing.status = "processing"
+                db.add(existing)
+                db.commit()
+                db.refresh(existing)
+
+                try:
+                    chunks = _split_text(raw_text)
+                    _delete_doc_vectors(kb.chroma_collection_name, existing.id)
+                    _embed_and_store(
+                        collection_name=kb.chroma_collection_name,
+                        doc_id=existing.id,
+                        filename=file.filename or "document",
+                        file_path=str(saved_path),
+                        chunks=chunks,
+                    )
+                    existing.status = "indexed"
+                    logger.info(f"历史 error 文档重建索引成功: doc_id={existing.id}")
+                except Exception as e:
+                    existing.status = "error"
+                    logger.exception(
+                        f"历史 error 文档重建索引失败: doc_id={existing.id}, error={str(e)}"
+                    )
+                finally:
+                    db.add(existing)
+                    db.commit()
+                    db.refresh(existing)
+
+                return existing
+
             error_msg = "该文档已存在于当前知识库中（内容相同）"
             logger.warning(error_msg)
             raise ValueError(error_msg)
@@ -527,7 +735,20 @@ async def upload_document(
             status="processing",
         )
         db.add(doc)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            duplicated = db.scalar(
+                select(Document).where(
+                    Document.knowledge_base_id == kb_id,
+                    Document.content_hash.in_(compatible_hashes),
+                )
+            )
+            if duplicated is not None:
+                raise ValueError("该文档已存在于当前知识库中（内容相同）") from exc
+            raise ValueError("文档写入冲突，请稍后重试") from exc
+
         db.refresh(doc)
         logger.info(f"文档记录已写入数据库: doc_id={doc.id}")
 

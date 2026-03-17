@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 from sentence_transformers import SentenceTransformer
 
 from app.core.chroma import get_chroma_client
-from app.core.config import BASE_DIR
+from app.core.config import BASE_DIR, settings
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
@@ -24,15 +25,34 @@ _embedding_model = None
 _embedding_model_type = None
 
 
+def _resolve_local_model_path() -> Path | None:
+    """解析本地 embedding 模型路径，兼容新旧目录结构。"""
+    configured_root = Path(settings.models.model_root_path)
+    if not configured_root.is_absolute():
+        configured_root = (BASE_DIR / configured_root).resolve()
+
+    default_model = settings.models.default_embedding_model
+    legacy_root = Path(__file__).resolve().parent.parent.parent / "schemas" / "local_models"
+    candidates = [
+        configured_root / default_model,
+        configured_root,
+        configured_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
+        legacy_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
+    ]
+
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
 def _try_load_local_model():
     """尝试加载本地 BGE Embedding 模型"""
     global _embedding_model, _embedding_model_type
     try:
-        base_dir = Path(__file__).resolve().parent.parent.parent / "schemas"
-        model_path = base_dir / "local_models" / "models--BAAI--bge-base-zh-v1.5" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65"
-
-        if not model_path.exists():
-            logger.warning(f"本地模型路径不存在: {model_path}")
+        model_path = _resolve_local_model_path()
+        if model_path is None:
+            logger.warning("本地 embedding 模型路径不存在（已检查 config.models.model_root_path 与 legacy 路径）")
             return False
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -42,7 +62,7 @@ def _try_load_local_model():
         _embedding_model = SentenceTransformer(
             model_name_or_path=str(model_path),
             device=device,
-            cache_folder=str(base_dir / "local_models")
+            cache_folder=str((BASE_DIR / settings.models.model_root_path).resolve())
         )
         _embedding_model_type = "local_bge"
         logger.info("✅ 本地 BGE 模型加载成功")
@@ -58,8 +78,15 @@ def _try_load_qwen_model():
     try:
         from langchain_community.embeddings import DashScopeEmbeddings
 
+        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY")
+        if not api_key:
+            raise ValueError("未配置 DASHSCOPE_API_KEY 或 QWEN_API_KEY")
+
         logger.info("尝试加载千问模型")
-        _embedding_model = DashScopeEmbeddings(model="text-embedding-v2")
+        _embedding_model = DashScopeEmbeddings(
+            model="text-embedding-v2",
+            dashscope_api_key=api_key,
+        )
         _embedding_model_type = "qwen"
         logger.info("✅ 千问模型加载成功")
         return True
