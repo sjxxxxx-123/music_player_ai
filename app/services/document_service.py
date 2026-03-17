@@ -181,6 +181,14 @@ def _load_document_with_langchain(file_path: str, ext: str) -> str:
                 jq_schema=".",
                 text_content=False
             )
+        elif ext == "doc":
+            loader = UnstructuredWordDocumentLoader(file_path=file_path)
+        elif ext == "csv":
+            from langchain_community.document_loaders import CSVLoader
+            loader = CSVLoader(file_path=file_path, encoding="utf-8")
+        elif ext in ["xlsx", "xls"]:
+            from langchain_community.document_loaders import UnstructuredExcelLoader
+            loader = UnstructuredExcelLoader(file_path=file_path)
         else:
             logger.warning(f"langchain 加载器不支持的文件类型: .{ext}")
             return None
@@ -211,12 +219,23 @@ def parse_document(file_path: str, filename: str) -> str:
         logger.warning("langchain 加载器不可用，使用备用解析方法")
 
         # 备用方法：直接读取文本文件
-        if ext in {"txt", "md"}:
+        if ext in {"txt", "md", "csv"}:
             logger.info("备用方法：解析文本文件")
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 result = f.read()
             logger.info(f"文本解析完成: 文本长度: {len(result)}")
             return result
+        elif ext in ["xlsx", "xls"]:
+            logger.info("备用方法：解析Excel文件")
+            try:
+                import pandas as pd
+                df = pd.read_excel(file_path)
+                result = df.to_string(index=False)
+                logger.info(f"Excel解析完成: 文本长度: {len(result)}")
+                return result
+            except Exception as e:
+                logger.warning(f"Excel解析失败: {str(e)}")
+                raise ValueError(f"Excel文件解析失败: {str(e)}")
 
         logger.error(f"不支持解析文件类型: .{ext}")
         raise ValueError(f"不支持解析文件类型 .{ext}")
