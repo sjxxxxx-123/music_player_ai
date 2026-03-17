@@ -52,6 +52,11 @@ def _detect_creator_mode(original_prompt: str, effective_question: str) -> str |
     if not raw.strip():
         return None
 
+    # 显式知识库方向词：永远不进入创作模式
+    _KB_EXPLICIT_SIGNALS = ["从知识库", "知识库中", "文档中", "资料中", "上传的文件", "上传文件", "根据文档"]
+    if any(signal in raw for signal in _KB_EXPLICIT_SIGNALS):
+        return None
+
     if any(token in raw for token in ["ai作词", "作词", "歌词创作", "写词", "填词"]):
         return "lyric"
     if any(token in raw for token in ["ai作曲", "作曲", "编曲", "和弦"]):

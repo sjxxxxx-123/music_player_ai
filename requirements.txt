@@ -15,6 +15,7 @@ click==8.3.1
 colorama==0.4.6
 cryptography==46.0.5
 distro==1.9.0
+dashscope==1.24.9
 durationpy==0.10
 ecdsa==0.19.1
 fastapi==0.115.0
