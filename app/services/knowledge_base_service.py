@@ -344,21 +344,55 @@ def _is_conversation_knowledge_base(db: Session, kb: KnowledgeBase) -> bool:
 
 def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
     """强制删除知识库的所有相关数据"""
-    from app.services.document_service import delete_document
+    import logging
+    logger = logging.getLogger(__name__)
+    from app.services.document_service import _delete_doc_vectors
     
-    # 1. 删除所有相关文档及其向量
-    documents = db.scalars(select(Document).where(Document.knowledge_base_id == kb.id)).all()
-    for doc in documents:
-        try:
-            delete_document(db=db, kb_id=kb.id, doc_id=doc.id)
-        except Exception:
-            pass
-    
-    # 2. 删除相关的聊天记录
-    chat_logs = db.scalars(select(ChatLog).where(ChatLog.knowledge_base_id == kb.id)).all()
-    for log in chat_logs:
-        db.delete(log)
-    db.commit()
+    try:
+        logger.info(f"开始强制清理会话知识库数据: kb_id={kb.id}, collection={kb.chroma_collection_name}")
+        
+        # 1. 先逐个删除文档向量（为了彻底清理）
+        documents = db.scalars(select(Document).where(Document.knowledge_base_id == kb.id)).all()
+        for doc in documents:
+            try:
+                _delete_doc_vectors(kb.chroma_collection_name, doc.id)
+            except Exception:
+                pass
+        
+        # 2. 删除所有文档文件
+        for doc in documents:
+            try:
+                file_path = Path(doc.file_path)
+                if file_path.exists() and file_path.is_file():
+                    file_path.unlink()
+                    logger.info(f"✅ 删除文档文件: {file_path}")
+            except Exception as e:
+                logger.warning(f"⚠️ 删除文档文件失败: {str(e)}")
+        
+        # 3. 删除知识库上传目录
+        kb_upload_dir = BASE_DIR / "data" / "uploads" / str(kb.id)
+        if kb_upload_dir.exists() and kb_upload_dir.is_dir():
+            try:
+                shutil.rmtree(kb_upload_dir)
+                logger.info(f"✅ 删除上传目录: {kb_upload_dir}")
+            except Exception as e:
+                logger.warning(f"⚠️ 删除上传目录失败: {str(e)}")
+        
+        # 4. 直接删除所有文档记录
+        deleted_docs = db.execute(Document.__table__.delete().where(Document.knowledge_base_id == kb.id))
+        logger.info(f"✅ 删除文档记录数: {deleted_docs.rowcount}")
+        
+        # 5. 直接删除所有相关的聊天记录
+        deleted_chat_logs = db.execute(ChatLog.__table__.delete().where(ChatLog.knowledge_base_id == kb.id))
+        logger.info(f"✅ 删除聊天记录数: {deleted_chat_logs.rowcount}")
+        
+        db.commit()
+        logger.info(f"✅ 会话知识库数据强制清理完成: kb_id={kb.id}")
+        
+    except Exception as e:
+        db.rollback()
+        logger.error(f"❌ 强制清理会话知识库数据失败: {str(e)}", exc_info=True)
+        raise
 
 
 def delete_knowledge_base(
@@ -368,6 +402,9 @@ def delete_knowledge_base(
     mode: Literal["logical", "physical"],
     current_user: User,
 ) -> KnowledgeBaseDeleteResponse:
+    import logging
+    logger = logging.getLogger(__name__)
+    
     kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
     if kb is None:
         raise ValueError("知识库不存在或无权限访问")
@@ -400,23 +437,36 @@ def delete_knowledge_base(
         _force_delete_knowledge_base_data(db, kb)
 
     # 删除向量库集合
+    logger.info(f"尝试删除向量库集合: {kb.chroma_collection_name}")
     try:
-        get_chroma_client().delete_collection(name=kb.chroma_collection_name)
-    except Exception:
-        # Collection may already be removed; continue DB cleanup.
-        pass
+        chroma_client = get_chroma_client()
+        # 先检查集合是否存在
+        collections = chroma_client.list_collections()
+        collection_names = [col.name for col in collections]
+        logger.info(f"当前所有向量库集合: {collection_names}")
+        
+        if kb.chroma_collection_name in collection_names:
+            chroma_client.delete_collection(name=kb.chroma_collection_name)
+            logger.info(f"✅ 向量库集合删除成功: {kb.chroma_collection_name}")
+        else:
+            logger.warning(f"⚠️ 向量库集合不存在，跳过删除: {kb.chroma_collection_name}")
+    except Exception as e:
+        logger.error(f"❌ 删除向量库集合时出错: {str(e)}", exc_info=True)
+        # 即使删除向量库失败，也要继续清理其他数据
 
     # 删除元数据文件
     meta_path = _kb_meta_path(kb.id)
     if meta_path.exists():
         try:
             meta_path.unlink()
-        except Exception:
-            pass
+            logger.info(f"✅ 元数据文件删除成功: {meta_path}")
+        except Exception as e:
+            logger.error(f"❌ 删除元数据文件时出错: {str(e)}")
 
     # 删除知识库记录
     db.delete(kb)
     db.commit()
+    logger.info(f"✅ 知识库记录删除成功: kb_id={kb_id}")
 
     return KnowledgeBaseDeleteResponse(
         knowledge_base_id=kb_id,
