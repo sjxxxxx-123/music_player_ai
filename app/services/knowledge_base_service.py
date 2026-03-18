@@ -382,6 +382,31 @@ def get_knowledge_base_read(
     return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
 
 
+def _is_conversation_knowledge_base(db: Session, kb: KnowledgeBase) -> bool:
+    """检查是否为会话知识库"""
+    meta = _load_kb_meta(kb.id)
+    return str(meta.get("scope", "")) == "conversation"
+
+
+def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
+    """强制删除知识库的所有相关数据"""
+    from app.services.document_service import delete_document
+
+    # 1. 删除所有相关文档及其向量
+    documents = db.scalars(select(Document).where(Document.knowledge_base_id == kb.id)).all()
+    for doc in documents:
+        try:
+            delete_document(db=db, kb_id=kb.id, doc_id=doc.id)
+        except Exception:
+            pass
+
+    # 2. 删除相关的聊天记录
+    chat_logs = db.scalars(select(ChatLog).where(ChatLog.knowledge_base_id == kb.id)).all()
+    for log in chat_logs:
+        db.delete(log)
+    db.commit()
+
+
 def delete_knowledge_base(
     db: Session,
     *,
@@ -405,19 +430,29 @@ def delete_knowledge_base(
             message="知识库已逻辑删除",
         )
 
-    doc_count = int(db.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == kb.id)) or 0)
-    chat_log_count = int(db.scalar(select(func.count(ChatLog.id)).where(ChatLog.knowledge_base_id == kb.id)) or 0)
-    if doc_count > 0 or chat_log_count > 0:
-        raise ValueError(
-            f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={chat_log_count}）。"
-        )
+    # 检查是否为会话知识库，如果是则强制清理所有相关数据
+    is_conversation_kb = _is_conversation_knowledge_base(db, kb)
 
+    if not is_conversation_kb:
+        # 普通知识库：检查是否有外部引用
+        doc_count = int(db.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == kb.id)) or 0)
+        chat_log_count = int(db.scalar(select(func.count(ChatLog.id)).where(ChatLog.knowledge_base_id == kb.id)) or 0)
+        if doc_count > 0 or chat_log_count > 0:
+            raise ValueError(
+                f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={chat_log_count}）。"
+            )
+    else:
+        # 会话知识库：强制清理所有相关数据
+        _force_delete_knowledge_base_data(db, kb)
+
+    # 删除向量库集合
     try:
         get_chroma_client().delete_collection(name=kb.chroma_collection_name)
     except Exception:
         # Collection may already be removed; continue DB cleanup.
         pass
 
+    # 删除元数据文件
     meta_path = _kb_meta_path(kb.id)
     if meta_path.exists():
         try:
@@ -425,6 +460,7 @@ def delete_knowledge_base(
         except Exception:
             pass
 
+    # 删除知识库记录
     db.delete(kb)
     db.commit()
 
