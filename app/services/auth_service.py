@@ -22,9 +22,21 @@ def authenticate_user(db: Session, username: str, password: str) -> User | None:
     user = get_user_by_username(db, username)
     if user is None:
         return None
-    if not verify_password(password, user.password_hash):
-        return None
-    return user
+
+    # Normal path: password_hash stores a supported hash format.
+    if verify_password(password, user.password_hash):
+        return user
+
+    # Legacy compatibility: some manually inserted records may store plaintext
+    # in password_hash. If matched, upgrade it to a secure hash immediately.
+    if user.password_hash == password:
+        user.password_hash = get_password_hash(password)
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return user
+
+    return None
 
 
 def create_user(db: Session, payload: UserCreate, role: UserRole = UserRole.user) -> User:

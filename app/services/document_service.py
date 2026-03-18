@@ -13,6 +13,8 @@ import logging
 import os
 import re
 import uuid
+import threading
+import math
 from datetime import datetime, timezone
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
@@ -31,7 +33,8 @@ try:
         TextLoader,
         PyMuPDFLoader,
         Docx2txtLoader,
-        JSONLoader
+        JSONLoader,
+        UnstructuredWordDocumentLoader,
     )
     HAVE_LANGCHAIN_LOADERS = True
 except ImportError:
@@ -49,6 +52,7 @@ logger = logging.getLogger(__name__)
 _embedding_model = None
 _embedding_model_type = None
 _embedding_model_backend = None
+_model_lock = threading.Lock()  # 线程安全保护
 
 
 def _resolve_model_path(raw_path: str) -> Path:
@@ -77,22 +81,48 @@ def _resolve_local_model_path(model_name: str, configured_model_path: str) -> Pa
 
     legacy_root = Path(__file__).resolve().parent.parent / "schemas" / "local_models"
 
-    candidates: list[Path] = [
-        _resolve_model_path(configured_model_path),
-        configured_root / model_name,
-        configured_root / f"models--BAAI--{model_name}",
-        legacy_root / model_name,
-        legacy_root / f"models--BAAI--{model_name}",
-    ]
+    # 策略：
+    # 1. 如果配置路径是完整的模型快照路径（已包含 snapshots/xxx），优先使用
+    # 2. 如果是 models--BAAI-- 目录，自动查找最新快照
+    # 3. 回退到其他候选路径
+    
+    candidates: list[Path] = []
+    
+    # 首选：配置路径本身（可能已是完整快照路径）
+    configured_full_path = _resolve_model_path(configured_model_path)
+    candidates.append(configured_full_path)
+    
+    # 备选：配置根目录下的标准 HuggingFace 结构
+    candidates.append(configured_root / f"models--BAAI--{model_name}")
+    
+    # 兼容：传统 legacy 路径
+    candidates.append(legacy_root / f"models--BAAI--{model_name}")
+    candidates.append(legacy_root / model_name)
+    candidates.append(configured_root / model_name)
 
+    logger.info(f"模型路径解析: model_name={model_name}, 尝试候选项: {[str(p) for p in candidates][:3]}")
+    
     for candidate in candidates:
         if not candidate.exists():
+            logger.debug(f"  候选路径不存在: {candidate}")
             continue
+        
+        logger.info(f"  候选路径存在: {candidate}")
+        
+        # 若候选项是 HuggingFace 缓存结构（models--BAAI--...），自动找最新快照
         if candidate.name.startswith("models--"):
             snapshot = _pick_snapshot_dir(candidate)
             if snapshot is not None:
+                logger.info(f"  使用快照目录: {snapshot}")
                 return snapshot
+            logger.debug(f"  未找到快照目录: {candidate}/snapshots")
+            continue
+        
+        # 否则直接返回候选路径（假设它是模型目录）
+        logger.info(f"  使用模型路径: {candidate}")
         return candidate
+    
+    logger.warning(f"未找到任何有效的本地模型路径: model_name={model_name}, configured_path={configured_model_path}")
     return None
 
 
@@ -103,24 +133,43 @@ def _try_load_local_model(model_name: str, model_path: str) -> bool:
         path = _resolve_local_model_path(model_name, model_path)
 
         if path is None or not path.exists():
-            logger.warning(f"本地模型路径不存在: model_name={model_name}, configured_path={model_path}")
+            logger.error(
+                f"❌ 本地模型路径不存在或无法解析: "
+                f"model_name={model_name}, configured_path={model_path}"
+            )
             return False
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"尝试加载本地 Embedding 模型，设备: {device}")
-        logger.info(f"模型名称: {model_name}, 路径: {path}")
+        logger.info(f"开始加载本地 Embedding 模型: {model_name}")
+        logger.info(f"  设备: {device}")
+        logger.info(f"  路径: {path}")
+        logger.info(f"  配置维度: 768 (BGE)")
 
         _embedding_model = SentenceTransformer(
             model_name_or_path=str(path),
             device=device,
             cache_folder=str(_resolve_model_path(settings.models.model_root_path))
         )
+        
+        # 验证加载的模型
+        if hasattr(_embedding_model, 'get_sentence_embedding_dimension'):
+            actual_dim = _embedding_model.get_sentence_embedding_dimension()
+            logger.info(f"  实际维度: {actual_dim}")
+            if actual_dim != 768:
+                logger.warning(f"  维度不匹配: 期望 768，但模型返回 {actual_dim}")
+        
         _embedding_model_type = model_name
         _embedding_model_backend = "local"
         logger.info(f"✅ 本地模型加载成功: {model_name}")
         return True
     except Exception as e:
-        logger.warning(f"❌ 本地模型加载失败 ({model_name}): {str(e)}")
+        logger.error(
+            f"❌ 本地模型加载失败 ({model_name}): {str(e)}\n"
+            f"  检查项:\n"
+            f"  1. 路径是否存在: {path if 'path' in locals() else 'N/A'}\n"
+            f"  2. config.json 是否包含 model_type\n"
+            f"  3. 文件权限是否正确"
+        )
         return False
 
 
@@ -152,33 +201,60 @@ def _iter_embedding_candidates():
 
 
 def _get_embedding_model():
-    """获取 Embedding 模型（按配置顺序回退）。"""
+    """获取 Embedding 模型（按配置顺序回退）。线程安全。"""
     global _embedding_model, _embedding_model_type, _embedding_model_backend
+    
+    # 快速检查（无锁）
     if _embedding_model is not None:
         return _embedding_model, _embedding_model_type
+    
+    # 获取锁进行初始化
+    with _model_lock:
+        # 双重检查锁
+        if _embedding_model is not None:
+            return _embedding_model, _embedding_model_type
+        
+        logger.info("=" * 80)
+        logger.info("开始初始化 Embedding 模型（线程安全）...")
+        logger.info("=" * 80)
 
-    logger.info("开始初始化 Embedding 模型...")
+        for candidate in _iter_embedding_candidates():
+            backend = candidate.backend.lower().strip()
+            logger.info(f"\n尝试加载: {candidate.name} ({backend})")
+            
+            if backend == "local":
+                if _try_load_local_model(candidate.name, candidate.path):
+                    logger.info(f"✅ 初始化成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
+                    logger.info("=" * 80)
+                    return _embedding_model, _embedding_model_type
+                logger.warning(f"❌ 本地模型加载失败，继续尝试下一个候选...")
+                continue
+            
+            if backend in {"dashscope", "qwen"}:
+                if _try_load_dashscope_model(candidate.name, candidate.remote_model):
+                    logger.info(f"✅ 初始化成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
+                    logger.info("=" * 80)
+                    return _embedding_model, _embedding_model_type
+                logger.warning(f"❌ DashScope 模型加载失败，继续尝试下一个候选...")
+                continue
+            
+            logger.warning(f"⚠️  跳过未知 backend 的模型配置: name={candidate.name}, backend={candidate.backend}")
 
-    for candidate in _iter_embedding_candidates():
-        backend = candidate.backend.lower().strip()
-        if backend == "local":
-            if _try_load_local_model(candidate.name, candidate.path):
-                logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
-                return _embedding_model, _embedding_model_type
-            continue
-        if backend in {"dashscope", "qwen"}:
-            if _try_load_dashscope_model(candidate.name, candidate.remote_model):
-                logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
-                return _embedding_model, _embedding_model_type
-            continue
-        logger.warning(f"跳过未知 backend 的模型配置: name={candidate.name}, backend={candidate.backend}")
+        logger.warning("=" * 80)
+        logger.warning("配置的所有模型都加载失败，尝试兼容性兜底加载...")
+        if _try_load_dashscope_model("qwen-text-embedding-v2", "text-embedding-v2"):
+            logger.info(f"✅ 兜底成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
+            logger.info("=" * 80)
+            return _embedding_model, _embedding_model_type
 
-    logger.warning("配置模型均加载失败，尝试兼容性兜底加载")
-    if _try_load_dashscope_model("qwen-text-embedding-v2", "text-embedding-v2"):
-        logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
-        return _embedding_model, _embedding_model_type
-
-    raise RuntimeError("无法加载任何 Embedding 模型，请检查模型列表配置与 API Key")
+        logger.error("=" * 80)
+        logger.error("❌ 致命错误：无法加载任何 Embedding 模型")
+        logger.error("   请检查:")
+        logger.error("   1. 本地模型路径和文件是否完整")
+        logger.error("   2. DASHSCOPE_API_KEY 是否已设置")
+        logger.error("   3. 网络连接是否正常")
+        logger.error("=" * 80)
+        raise RuntimeError("无法加载任何 Embedding 模型，请检查模型列表配置与 API Key")
 
 # 上传文件落盘目录
 _UPLOAD_DIR = BASE_DIR / "data" / "uploads"
@@ -720,6 +796,97 @@ def get_chunk_similarity(
         "matched_chunk_id": best_match.get("matched_chunk_id") if best_match else None,
         "matched_document_id": best_match.get("matched_document_id") if best_match else None,
         "matched_content": best_match.get("matched_content") if best_match else None,
+    }
+
+
+def _embed_query_text(query_text: str) -> list[float]:
+    model, _ = _get_embedding_model()
+
+    if hasattr(model, "encode"):
+        vector = model.encode(
+            [query_text],
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+        )[0]
+        return vector.tolist()
+
+    if hasattr(model, "embed_query"):
+        return list(model.embed_query(query_text))
+
+    if hasattr(model, "embed_documents"):
+        vectors = model.embed_documents([query_text])
+        if not vectors:
+            raise ValueError("查询文本向量化失败")
+        return list(vectors[0])
+
+    raise ValueError("当前 Embedding 模型不支持向量化接口")
+
+
+def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    if len(vec_a) != len(vec_b):
+        raise ValueError(f"向量维度不一致: {len(vec_a)} vs {len(vec_b)}")
+
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for a, b in zip(vec_a, vec_b):
+        dot += a * b
+        norm_a += a * a
+        norm_b += b * b
+
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+def get_chunk_similarity_by_query_text(
+    db: Session,
+    *,
+    knowledge_base_id: int,
+    document_id: int,
+    chunk_id: str,
+    query_text: str,
+) -> dict[str, Any]:
+    kb = db.get(KnowledgeBase, knowledge_base_id)
+    if kb is None:
+        raise ValueError("知识库不存在")
+
+    text = (query_text or "").strip()
+    if not text:
+        raise ValueError("query_text 不能为空")
+
+    collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
+    target = collection.get(ids=[chunk_id], include=["documents", "metadatas", "embeddings"])
+    target_ids = list(target.get("ids") or [])
+    if not target_ids:
+        raise ValueError("文本块不存在")
+
+    target_embeddings = list(target.get("embeddings") or [])
+    if not target_embeddings or target_embeddings[0] is None:
+        raise ValueError("文本块缺少向量数据")
+
+    target_embedding = list(target_embeddings[0])
+    query_embedding = _embed_query_text(text)
+    score = _cosine_similarity(query_embedding, target_embedding)
+    score = max(0.0, min(1.0, float(score)))
+
+    target_documents = list(target.get("documents") or [])
+    target_metadatas = list(target.get("metadatas") or [])
+    metadata = target_metadatas[0] if target_metadatas and isinstance(target_metadatas[0], dict) else {}
+    matched_doc_raw = metadata.get("document_id", metadata.get("doc_id"))
+    try:
+        matched_doc_id = int(matched_doc_raw) if matched_doc_raw is not None else None
+    except (TypeError, ValueError):
+        matched_doc_id = None
+
+    return {
+        "knowledge_base_id": knowledge_base_id,
+        "document_id": document_id,
+        "chunk_id": chunk_id,
+        "similarity_score": round(score, 4),
+        "matched_chunk_id": str(target_ids[0]),
+        "matched_document_id": matched_doc_id,
+        "matched_content": str(target_documents[0] or "") if target_documents else "",
     }
 
 

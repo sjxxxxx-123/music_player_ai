@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 class UserRole(str, enum.Enum):
     admin = "admin"
+    kb_admin = "kb_admin"
     user = "user"
 
 

@@ -195,9 +195,13 @@ def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, includ
     )
 
 
+def _is_kb_supervisor(role: UserRole) -> bool:
+    return role in {UserRole.admin, UserRole.kb_admin}
+
+
 def _query_accessible_kb(db: Session, *, kb_id: int, current_user: User) -> KnowledgeBase | None:
     statement = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-    if current_user.role != UserRole.admin:
+    if not _is_kb_supervisor(current_user.role):
         statement = statement.where(KnowledgeBase.owner_id == current_user.id)
     return db.scalar(statement)
 
@@ -271,7 +275,7 @@ def list_knowledge_bases(
     query: KnowledgeBaseListQuery,
 ) -> list[KnowledgeBaseRead]:
     statement = select(KnowledgeBase)
-    if current_role != UserRole.admin:
+    if not _is_kb_supervisor(current_role):
         statement = statement.where(KnowledgeBase.owner_id == current_user_id)
 
     if query.name:
@@ -687,7 +691,7 @@ def get_document_for_user(db: Session, current_user: User, document_id: int) -> 
         .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
         .where(Document.id == document_id)
     )
-    if current_user.role != UserRole.admin:
+    if not _is_kb_supervisor(current_user.role):
         statement = statement.where(KnowledgeBase.owner_id == current_user.id)
     return db.scalar(statement)
 

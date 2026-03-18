@@ -12,9 +12,10 @@ from app.api.deps import get_current_user
 from app.core.config import settings
 from app.core.config import BASE_DIR
 from app.core.database import get_db
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.knowledge_base import (
     AsyncUploadAccepted,
+    ChunkSimilarityQueryRequest,
     ChunkSimilarityRead,
     DocumentDeleteResponse,
     DocumentChunkPreview,
@@ -35,7 +36,7 @@ from app.schemas.knowledge_base import (
 from app.services.document_service import (
     build_document_preview_text,
     delete_document,
-    get_chunk_similarity,
+    get_chunk_similarity_by_query_text,
     get_document_chunk_count,
     list_documents,
     list_document_chunks,
@@ -56,6 +57,18 @@ from app.services.pinned_kb_ingestion_service import sync_pinned_kb_from_sources
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
+
+
+def _can_manage_kb(current_user: User, owner_id: int) -> bool:
+    if current_user.role in {UserRole.admin, UserRole.kb_admin}:
+        return True
+    return owner_id == current_user.id
+
+
+def _can_view_vector_job(current_user: User, requested_by: int | None) -> bool:
+    if current_user.role in {UserRole.admin, UserRole.kb_admin}:
+        return True
+    return requested_by == current_user.id
 
 
 def _get_file_size(file_path: str) -> int | None:
@@ -299,37 +312,38 @@ def preview_document(
     )
 
 
-@router.get("/{knowledge_base_id}/documents/{document_id}/chunks/{chunk_id}/similarity", response_model=ChunkSimilarityRead)
+@router.post("/{knowledge_base_id}/documents/{document_id}/chunks/{chunk_id}/similarity", response_model=ChunkSimilarityRead)
 def preview_chunk_similarity(
     knowledge_base_id: int,
     document_id: int,
     chunk_id: str,
+    payload: ChunkSimilarityQueryRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ChunkSimilarityRead:
     from app.models.knowledge_base import KnowledgeBase
-    from app.models.user import UserRole
     from sqlalchemy import select
 
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
-        payload = get_chunk_similarity(
+        similarity_payload = get_chunk_similarity_by_query_text(
             db,
             knowledge_base_id=knowledge_base_id,
             document_id=document_id,
             chunk_id=chunk_id,
+            query_text=payload.query_text,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"相似度计算失败: {exc}") from exc
 
-    return ChunkSimilarityRead.model_validate(payload)
+    return ChunkSimilarityRead.model_validate(similarity_payload)
 
 
 @router.get("/documents/{document_id}/download")
@@ -368,13 +382,12 @@ async def upload_document_to_kb(
     """上传文档到指定知识库，自动解析分块并写入向量库。"""
     # 权限校验：非 admin 只能操作自己的知识库
     from app.models.knowledge_base import KnowledgeBase
-    from app.models.user import UserRole
     from sqlalchemy import select
 
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     if async_index:
@@ -411,13 +424,12 @@ def trigger_reindex_job(
     current_user: User = Depends(get_current_user),
 ) -> VectorJobRead:
     from app.models.knowledge_base import KnowledgeBase
-    from app.models.user import UserRole
     from sqlalchemy import select
 
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     job = create_reindex_job(
@@ -433,13 +445,11 @@ def get_vector_job_status(
     job_id: str,
     current_user: User = Depends(get_current_user),
 ) -> VectorJobRead:
-    from app.models.user import UserRole
-
     job = get_job(job_id)
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
 
-    if current_user.role != UserRole.admin and job.get("requested_by") != current_user.id:
+    if not _can_view_vector_job(current_user, job.get("requested_by")):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该任务")
 
     return VectorJobRead.model_validate(job)
@@ -453,13 +463,12 @@ def list_documents_in_kb(
 ) -> list[DocumentRead]:
     """列出知识库中所有文档。"""
     from app.models.knowledge_base import KnowledgeBase
-    from app.models.user import UserRole
     from sqlalchemy import select
 
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     docs = list_documents(db=db, kb_id=knowledge_base_id)
@@ -486,13 +495,12 @@ def delete_document_from_kb(
 ) -> DocumentDeleteResponse:
     """删除知识库中指定文档，同步清理向量。"""
     from app.models.knowledge_base import KnowledgeBase
-    from app.models.user import UserRole
     from sqlalchemy import select
 
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     deleted = delete_document(db=db, kb_id=knowledge_base_id, doc_id=document_id)
@@ -522,7 +530,7 @@ async def creator_upload_to_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     # 逐个上传文件
@@ -670,7 +678,7 @@ def creator_list_documents(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该知识库")
 
     docs = list_documents(db, knowledge_base_id)
@@ -734,7 +742,7 @@ def creator_delete_document(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if kb.owner_id != current_user.id:
+    if not _can_manage_kb(current_user, kb.owner_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     success = delete_document(db, knowledge_base_id, document_id)
