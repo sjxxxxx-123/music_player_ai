@@ -15,6 +15,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,6 @@ from fastapi import UploadFile
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 try:
@@ -48,102 +48,144 @@ logger = logging.getLogger(__name__)
 # 模型配置
 _embedding_model = None
 _embedding_model_type = None
+_embedding_model_backend = None
 
 
-def _resolve_local_model_path() -> Path | None:
-    """解析本地 embedding 模型路径，兼容新旧目录结构。"""
+def _resolve_model_path(raw_path: str) -> Path:
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = BASE_DIR / candidate
+    return candidate.resolve()
+
+
+def _pick_snapshot_dir(models_cache_dir: Path) -> Path | None:
+    snapshots_dir = models_cache_dir / "snapshots"
+    if not snapshots_dir.exists() or not snapshots_dir.is_dir():
+        return None
+    candidates = [p for p in snapshots_dir.iterdir() if p.is_dir()]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def _resolve_local_model_path(model_name: str, configured_model_path: str) -> Path | None:
+    """解析本地 embedding 模型路径，兼容配置路径与 HuggingFace 缓存结构。"""
     configured_root = Path(settings.models.model_root_path)
     if not configured_root.is_absolute():
         configured_root = (BASE_DIR / configured_root).resolve()
 
-    default_model = settings.models.default_embedding_model
     legacy_root = Path(__file__).resolve().parent.parent / "schemas" / "local_models"
-    candidates = [
-        configured_root / default_model,
-        configured_root,
-        configured_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
-        legacy_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
+
+    candidates: list[Path] = [
+        _resolve_model_path(configured_model_path),
+        configured_root / model_name,
+        configured_root / f"models--BAAI--{model_name}",
+        legacy_root / model_name,
+        legacy_root / f"models--BAAI--{model_name}",
     ]
 
-    for path in candidates:
-        if path.exists():
-            return path
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if candidate.name.startswith("models--"):
+            snapshot = _pick_snapshot_dir(candidate)
+            if snapshot is not None:
+                return snapshot
+        return candidate
     return None
 
 
-def _try_load_local_model():
-    """尝试加载本地 BGE Embedding 模型"""
-    global _embedding_model, _embedding_model_type
+def _try_load_local_model(model_name: str, model_path: str) -> bool:
+    """尝试加载本地 Embedding 模型。"""
+    global _embedding_model, _embedding_model_type, _embedding_model_backend
     try:
-        model_path = _resolve_local_model_path()
-        if model_path is None:
-            logger.warning("本地 embedding 模型路径不存在（已检查 config.models.model_root_path 与 legacy 路径）")
+        path = _resolve_local_model_path(model_name, model_path)
+
+        if path is None or not path.exists():
+            logger.warning(f"本地模型路径不存在: model_name={model_name}, configured_path={model_path}")
             return False
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"尝试加载本地 BGE 模型，设备: {device}")
-        logger.info(f"模型路径: {model_path}")
+        logger.info(f"尝试加载本地 Embedding 模型，设备: {device}")
+        logger.info(f"模型名称: {model_name}, 路径: {path}")
 
         _embedding_model = SentenceTransformer(
-            model_name_or_path=str(model_path),
+            model_name_or_path=str(path),
             device=device,
-            cache_folder=str((BASE_DIR / settings.models.model_root_path).resolve())
+            cache_folder=str(_resolve_model_path(settings.models.model_root_path))
         )
-        _embedding_model_type = "local_bge"
-        logger.info("✅ 本地 BGE 模型加载成功")
+        _embedding_model_type = model_name
+        _embedding_model_backend = "local"
+        logger.info(f"✅ 本地模型加载成功: {model_name}")
         return True
     except Exception as e:
-        logger.warning(f"❌ 本地 BGE 模型加载失败: {str(e)}")
+        logger.warning(f"❌ 本地模型加载失败 ({model_name}): {str(e)}")
         return False
 
 
-def _try_load_qwen_model():
-    """尝试加载千问 Embedding 模型"""
-    global _embedding_model, _embedding_model_type
+def _try_load_dashscope_model(model_name: str, remote_model: str | None) -> bool:
+    """尝试加载 DashScope Embedding 模型。"""
+    global _embedding_model, _embedding_model_type, _embedding_model_backend
     try:
         from langchain_community.embeddings import DashScopeEmbeddings
 
-        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY")
-        if not api_key:
-            raise ValueError("未配置 DASHSCOPE_API_KEY 或 QWEN_API_KEY")
-
-        logger.info("尝试加载千问模型")
-        _embedding_model = DashScopeEmbeddings(
-            model="text-embedding-v2",
-            dashscope_api_key=api_key,
-        )
-        _embedding_model_type = "qwen"
-        logger.info("✅ 千问模型加载成功")
+        target_remote_model = remote_model or "text-embedding-v2"
+        logger.info(f"尝试加载 DashScope 模型: {model_name} -> {target_remote_model}")
+        _embedding_model = DashScopeEmbeddings(model=target_remote_model)
+        _embedding_model_type = model_name
+        _embedding_model_backend = "dashscope"
+        logger.info(f"✅ DashScope 模型加载成功: {model_name}")
         return True
     except Exception as e:
-        logger.warning(f"❌ 千问模型加载失败: {str(e)}")
+        logger.warning(f"❌ DashScope 模型加载失败 ({model_name}): {str(e)}")
         return False
 
 
+def _iter_embedding_candidates():
+    configured = [m for m in settings.models.embedding_models if m.enabled]
+    default_name = settings.models.default_embedding_model
+
+    # 默认模型优先，其余模型按配置顺序回退。
+    configured.sort(key=lambda item: 0 if item.name == default_name else 1)
+    return configured
+
+
 def _get_embedding_model():
-    """获取 Embedding 模型（优先本地，失败则用千问）"""
-    global _embedding_model, _embedding_model_type
+    """获取 Embedding 模型（按配置顺序回退）。"""
+    global _embedding_model, _embedding_model_type, _embedding_model_backend
     if _embedding_model is not None:
         return _embedding_model, _embedding_model_type
 
     logger.info("开始初始化 Embedding 模型...")
 
-    if _try_load_local_model():
-        logger.info(f"当前使用模型: {_embedding_model_type}")
+    for candidate in _iter_embedding_candidates():
+        backend = candidate.backend.lower().strip()
+        if backend == "local":
+            if _try_load_local_model(candidate.name, candidate.path):
+                logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
+                return _embedding_model, _embedding_model_type
+            continue
+        if backend in {"dashscope", "qwen"}:
+            if _try_load_dashscope_model(candidate.name, candidate.remote_model):
+                logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
+                return _embedding_model, _embedding_model_type
+            continue
+        logger.warning(f"跳过未知 backend 的模型配置: name={candidate.name}, backend={candidate.backend}")
+
+    logger.warning("配置模型均加载失败，尝试兼容性兜底加载")
+    if _try_load_dashscope_model("qwen-text-embedding-v2", "text-embedding-v2"):
+        logger.info(f"当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
         return _embedding_model, _embedding_model_type
 
-    if _try_load_qwen_model():
-        logger.info(f"当前使用模型: {_embedding_model_type}")
-        return _embedding_model, _embedding_model_type
-
-    raise RuntimeError("无法加载任何 Embedding 模型，请检查本地模型或千问 API 配置")
+    raise RuntimeError("无法加载任何 Embedding 模型，请检查模型列表配置与 API Key")
 
 # 上传文件落盘目录
 _UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 
-# 每个分块的目标字符数（中文约 300~500 字/块）
-_CHUNK_SIZE = 500
-_CHUNK_OVERLAP = 50
+# 每个分块的默认参数（可通过全局配置覆盖）
+_DEFAULT_CHUNK_SIZE = settings.text_split.default_chunk_size
+_DEFAULT_CHUNK_OVERLAP = settings.text_split.default_chunk_overlap
 
 
 # ---------------------------------------------------------------------------
@@ -401,11 +443,22 @@ def _load_document_text(file_path: str) -> str | None:
 # 向量化写入 Chroma
 # ---------------------------------------------------------------------------
 
-def _split_text(text: str) -> list[str]:
-    logger.info(f"开始文本分块: 文本长度={len(text)}, chunk_size={_CHUNK_SIZE}, chunk_overlap={_CHUNK_OVERLAP}")
+def _split_text(
+    text: str,
+    *,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
+) -> list[str]:
+    actual_chunk_size = chunk_size or settings.text_split.default_chunk_size or _DEFAULT_CHUNK_SIZE
+    actual_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.text_split.default_chunk_overlap
+    actual_chunk_overlap = max(0, min(actual_chunk_overlap, actual_chunk_size - 1))
+
+    logger.info(
+        f"开始文本分块: 文本长度={len(text)}, chunk_size={actual_chunk_size}, chunk_overlap={actual_chunk_overlap}"
+    )
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=_CHUNK_SIZE,
-        chunk_overlap=_CHUNK_OVERLAP,
+        chunk_size=actual_chunk_size,
+        chunk_overlap=actual_chunk_overlap,
         separators=["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""],
     )
     chunks = splitter.split_text(text)
@@ -435,9 +488,9 @@ def _embed_and_store(
         model, model_type = _get_embedding_model()
         logger.info(f"使用模型类型: {model_type}")
 
-        # 根据模型类型生成 embeddings
-        if model_type == "local_bge":
-            logger.info("使用本地 BGE 模型生成向量...")
+        # 根据模型能力生成 embeddings
+        if hasattr(model, "encode"):
+            logger.info("使用本地 sentence-transformers 模型生成向量...")
             embeddings = model.encode(
                 chunks,
                 normalize_embeddings=True,
@@ -447,12 +500,12 @@ def _embed_and_store(
             )
             embeddings_list = embeddings.tolist()
             logger.info(f"向量生成完成: embeddings_shape={embeddings.shape}")
-        elif model_type == "qwen":
-            logger.info("使用千问模型生成向量...")
+        elif hasattr(model, "embed_documents"):
+            logger.info("使用远程 Embedding 模型生成向量...")
             embeddings_list = model.embed_documents(chunks)
             logger.info(f"向量生成完成: vector_count={len(embeddings_list)}")
         else:
-            raise ValueError(f"未知的模型类型: {model_type}")
+            raise ValueError(f"未知的模型能力: {model_type}")
 
         # 存储到 ChromaDB
         client = get_chroma_client()
@@ -618,8 +671,8 @@ async def upload_document(
     kb_id: int,
     file: UploadFile,
     *,
-    chunk_size: int = _CHUNK_SIZE,
-    chunk_overlap: int = _CHUNK_OVERLAP,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> Document:
     """上传单个文档：校验 → 落盘 → 解析 → 分块 → 写向量 → 写 DB。
 
@@ -627,8 +680,8 @@ async def upload_document(
         db: 数据库 session。
         kb_id: 目标知识库 ID。
         file: FastAPI UploadFile 对象（已通过路由层权限校验）。
-        chunk_size: 每个分块的目标字符数，默认 800。
-        chunk_overlap: 相邻分块的重叠字符数，默认 100。
+        chunk_size: 每个分块的目标字符数，未传时使用全局默认值。
+        chunk_overlap: 相邻分块的重叠字符数，未传时使用全局默认值。
 
     Returns:
         已持久化的 Document ORM 对象。
@@ -650,6 +703,8 @@ async def upload_document(
             raise ValueError(error_msg)
 
         raw_content_hash = _sha256(data)
+        content_hash = _scoped_content_hash(data, kb_id)
+        compatible_hashes = [content_hash, raw_content_hash]
 
         # 获取知识库信息（调用方已确保权限）
         kb = db.get(KnowledgeBase, kb_id)
@@ -659,19 +714,11 @@ async def upload_document(
             raise ValueError(error_msg)
         logger.info(f"找到目标知识库: kb_name={kb.name}, chroma_collection={kb.chroma_collection_name}")
 
-        # 内容哈希按 KB 作用域隔离，避免跨 KB 唯一键冲突；兼容历史 raw hash。
-        content_hash = _scoped_content_hash(data, kb_id)
-        compatible_hashes = [content_hash, raw_content_hash]
-        logger.info(
-            "文件内容哈希计算完成: "
-            f"scoped_hash={content_hash[:16]}..., raw_hash={raw_content_hash[:16]}..."
-        )
-
-        # 拒绝同一 KB 内重复文件（兼容历史哈希）
+        # 拒绝重复文件（仅在同一 KB 内）
         existing = db.scalar(
             select(Document).where(
-                Document.knowledge_base_id == kb_id,
                 Document.content_hash.in_(compatible_hashes),
+                Document.knowledge_base_id == kb_id
             )
         )
         if existing is not None:
@@ -735,26 +782,13 @@ async def upload_document(
             status="processing",
         )
         db.add(doc)
-        try:
-            db.commit()
-        except IntegrityError as exc:
-            db.rollback()
-            duplicated = db.scalar(
-                select(Document).where(
-                    Document.knowledge_base_id == kb_id,
-                    Document.content_hash.in_(compatible_hashes),
-                )
-            )
-            if duplicated is not None:
-                raise ValueError("该文档已存在于当前知识库中（内容相同）") from exc
-            raise ValueError("文档写入冲突，请稍后重试") from exc
-
+        db.commit()
         db.refresh(doc)
         logger.info(f"文档记录已写入数据库: doc_id={doc.id}")
 
         # 分块 + 向量化
         try:
-            chunks = _split_text(raw_text)
+            chunks = _split_text(raw_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
             _embed_and_store(
                 collection_name=kb.chroma_collection_name,
                 doc_id=doc.id,
@@ -779,12 +813,12 @@ async def upload_document(
         raise
 
 
-def build_document_preview_text(document: Document, max_chars: int = 4000) -> tuple[str | None, bool]:
+def build_document_preview_text(document: Document, max_chars: int | None = None) -> tuple[str | None, bool]:
     text = _load_document_text(document.file_path)
     if text is None:
         return None, False
 
-    if len(text) <= max_chars:
+    if max_chars is None or len(text) <= max_chars:
         return text, False
     return text[:max_chars] + "\n...（预览已截断）", True
 

@@ -2,15 +2,19 @@ from mimetypes import guess_type
 from datetime import datetime
 from typing import Literal, List
 from pathlib import Path
+import yaml
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
+from app.core.config import BASE_DIR
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.knowledge_base import (
+    AsyncUploadAccepted,
     DocumentDeleteResponse,
     DocumentChunkPreview,
     DocumentPreviewResponse,
@@ -20,7 +24,12 @@ from app.schemas.knowledge_base import (
     KnowledgeBaseDeleteResponse,
     KnowledgeBaseListQuery,
     KnowledgeBaseRead,
+    PinnedKBSyncResponse,
+    SourcesYamlUpdateRequest,
+    SourcesYamlUpdateResponse,
     KnowledgeBaseUpdate,
+    VectorJobRead,
+    VectorReindexRequest,
 )
 from app.services.document_service import (
     build_document_preview_text,
@@ -30,15 +39,18 @@ from app.services.document_service import (
     list_document_chunks,
     upload_document,
 )
+from app.services.vector_job_service import create_reindex_job, create_upload_job, get_job
 from app.services.knowledge_base_service import (
-    build_document_preview_text,
     clone_knowledge_base,
     create_knowledge_base,
     delete_knowledge_base,
+    ensure_pinned_knowledge_base,
+    get_knowledge_base_read,
     get_document_for_user,
     list_knowledge_bases,
     update_knowledge_base,
 )
+from app.services.pinned_kb_ingestion_service import sync_pinned_kb_from_sources
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -73,6 +85,7 @@ def create_kb(
     )
 
 
+@router.get("", response_model=list[KnowledgeBaseRead], include_in_schema=False)
 @router.get("/", response_model=list[KnowledgeBaseRead])
 def list_kb(
     name: str | None = Query(default=None, description="按名称模糊筛选"),
@@ -102,6 +115,99 @@ def list_kb(
         current_role=current_user.role,
         query=query,
     )
+
+
+@router.get("/pinned/sources-yaml", response_class=PlainTextResponse)
+def get_pinned_sources_yaml(
+    current_user: User = Depends(get_current_user),
+) -> PlainTextResponse:
+    path = BASE_DIR / "config" / "sources.yaml"
+    if not path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="sources.yaml 不存在")
+    return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/yaml; charset=utf-8")
+
+
+@router.put("/pinned/sources-yaml", response_model=SourcesYamlUpdateResponse)
+def update_pinned_sources_yaml(
+    payload: SourcesYamlUpdateRequest,
+    current_user: User = Depends(get_current_user),
+) -> SourcesYamlUpdateResponse:
+    """更新 sources.yaml 配置文件（在线编辑保存）"""
+    path = BASE_DIR / "config" / "sources.yaml"
+    
+    # 验证YAML格式（但允许内容为空或注释）
+    try:
+        yaml.safe_load(payload.content)
+    except yaml.YAMLError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"YAML 格式错误: {str(exc)}"
+        ) from exc
+    
+    # 创建备份文件
+    backup_path = None
+    if path.exists():
+        from datetime import datetime as dt
+        timestamp = dt.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = path.parent / f"sources.yaml.backup.{timestamp}"
+        try:
+            backup_path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"创建备份失败: {str(exc)}"
+            ) from exc
+    
+    # 保存新内容
+    try:
+        path.write_text(payload.content, encoding="utf-8")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"保存文件失败: {str(exc)}"
+        ) from exc
+    
+    return SourcesYamlUpdateResponse(
+        success=True,
+        message="sources.yaml 已成功更新" + (f"，备份保存到 {backup_path.name}" if backup_path else ""),
+        backup_path=str(backup_path) if backup_path else None,
+        file_path=str(path),
+        content_length=len(payload.content),
+        saved_at=datetime.now().isoformat(),
+    )
+
+
+@router.post("/pinned/ensure", response_model=KnowledgeBaseRead)
+def ensure_pinned_kb(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> KnowledgeBaseRead:
+    kb = ensure_pinned_knowledge_base(db, owner=current_user)
+    read_model = get_knowledge_base_read(db, kb_id=kb.id, current_user=current_user)
+    if read_model is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="置顶知识库不存在")
+    return read_model
+
+
+@router.post("/pinned/sync", response_model=PinnedKBSyncResponse)
+def sync_pinned_kb(
+    config_path: str | None = Query(default=None, description="sources.yaml 路径，默认 config/sources.yaml"),
+    index_mode: Literal["all", "vector", "keyword"] = Query(default="all", description="索引刷新模式"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PinnedKBSyncResponse:
+    try:
+        payload = sync_pinned_kb_from_sources(
+            db,
+            owner=current_user,
+            config_path=config_path,
+            index_mode=index_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"同步失败: {exc}") from exc
+    return PinnedKBSyncResponse.model_validate(payload)
 
 
 @router.patch("/{knowledge_base_id}", response_model=KnowledgeBaseRead)
@@ -163,8 +269,6 @@ def clone_kb(
 @router.get("/documents/{document_id}/preview", response_model=DocumentPreviewResponse)
 def preview_document(
     document_id: int,
-    max_chars: int = Query(default=4000, ge=200, le=50000, description="原文预览最大字符数"),
-    max_chunks: int = Query(default=20, ge=1, le=200, description="返回的分块预览数量上限"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> DocumentPreviewResponse:
@@ -172,9 +276,9 @@ def preview_document(
     if document is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
 
-    preview_text, preview_truncated = build_document_preview_text(document, max_chars=max_chars)
+    preview_text, preview_truncated = build_document_preview_text(document, max_chars=None)
     chunk_count = get_document_chunk_count(db=db, document=document)
-    chunk_items = list_document_chunks(db=db, document=document, max_chunks=max_chunks)
+    chunk_items = list_document_chunks(db=db, document=document, max_chunks=None)
 
     return DocumentPreviewResponse(
         document_id=document.id,
@@ -215,15 +319,16 @@ def download_document(
     )
 
 
-@router.post("/{knowledge_base_id}/documents", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
+@router.post("/{knowledge_base_id}/documents", response_model=DocumentRead | AsyncUploadAccepted, status_code=status.HTTP_201_CREATED)
 async def upload_document_to_kb(
     knowledge_base_id: int,
     file: UploadFile = File(..., description="待上传文件（pdf/txt/md/docx）"),
-    chunk_size: int = Form(default=800, ge=100, le=10000, description="每个文本块的目标字符数（默认 800）"),
-    chunk_overlap: int = Form(default=100, ge=0, le=2000, description="相邻文本块的重叠字符数（默认 100）"),
+    chunk_size: int = Form(default=settings.text_split.default_chunk_size, ge=100, le=10000, description="每个文本块的目标字符数（默认取系统配置）"),
+    chunk_overlap: int = Form(default=settings.text_split.default_chunk_overlap, ge=0, le=2000, description="相邻文本块的重叠字符数（默认取系统配置）"),
+    async_index: bool = Form(default=False, description="是否异步执行向量化（true 时返回 job_id）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-) -> DocumentRead:
+) -> DocumentRead | AsyncUploadAccepted:
     """上传文档到指定知识库，自动解析分块并写入向量库。"""
     # 权限校验：非 admin 只能操作自己的知识库
     from app.models.knowledge_base import KnowledgeBase
@@ -235,6 +340,19 @@ async def upload_document_to_kb(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
     if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    if async_index:
+        data = await file.read()
+        filename = file.filename or "document"
+        job = create_upload_job(
+            kb_id=knowledge_base_id,
+            filename=filename,
+            data=data,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            requested_by=current_user.id,
+        )
+        return AsyncUploadAccepted(job=VectorJobRead.model_validate(job))
 
     try:
         doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
@@ -248,6 +366,47 @@ async def upload_document_to_kb(
             "chunk_count": get_document_chunk_count(db=db, document=doc),
         }
     )
+
+
+@router.post("/vector-jobs/reindex", response_model=VectorJobRead, status_code=status.HTTP_202_ACCEPTED)
+def trigger_reindex_job(
+    payload: VectorReindexRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> VectorJobRead:
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    job = create_reindex_job(
+        kb_id=payload.knowledge_base_id,
+        document_id=payload.document_id,
+        requested_by=current_user.id,
+    )
+    return VectorJobRead.model_validate(job)
+
+
+@router.get("/vector-jobs/{job_id}", response_model=VectorJobRead)
+def get_vector_job_status(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+) -> VectorJobRead:
+    from app.models.user import UserRole
+
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+
+    if current_user.role != UserRole.admin and job.get("requested_by") != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看该任务")
+
+    return VectorJobRead.model_validate(job)
 
 
 @router.get("/{knowledge_base_id}/documents", response_model=list[DocumentRead])
