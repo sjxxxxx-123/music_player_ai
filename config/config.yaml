@@ -29,7 +29,7 @@ models:
 vector_db:
   chroma_persist_path: ./data/chroma
 chat:
-  default_model: qwen-3.5-plus
+  default_model: qwen3.5-plus
   routing_model: qwen-turbo
   tool_call_model: qwen-turbo
   pandas_generation_model: qwen-max

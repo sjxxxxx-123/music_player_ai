@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from uuid import uuid4
 from typing import Literal, TypedDict
@@ -38,6 +39,8 @@ Intent = Literal[
     "knowledge_base_management",
     "system_help",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class AgentState(TypedDict):
@@ -457,7 +460,13 @@ def _answer_without_kb_sources(
             temperature=state["temperature"],
             timeout_seconds=state["answer_generation_timeout_seconds"],
         )
-    except Exception:
+    except Exception as exc:
+        logger.exception(
+            "LLM fallback generation failed in _answer_without_kb_sources (model=%s, reason=%s): %s",
+            state.get("model"),
+            reason,
+            exc,
+        )
         answer = "知识库未命中，且当前大模型回答失败，请稍后重试。"
 
     state["answer_markdown"] = _build_markdown_with_followups(

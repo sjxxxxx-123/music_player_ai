@@ -45,7 +45,7 @@ class RetrievalFilter(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
-    model: str = "gpt-4o-mini"
+    model: str | None = None
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)

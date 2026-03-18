@@ -205,6 +205,7 @@ def _ingest_turn_into_conversation_kb(
 def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id: int) -> dict:
     conversation_id = payload.conversation_id or uuid4().hex
     scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
+    resolved_model = (payload.model or settings.chat.default_model).strip() or settings.chat.default_model
     conversation_kb_id = _resolve_conversation_kb_id(
         db=db,
         user_id=user_id,
@@ -331,7 +332,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
     contextual_query = _build_contextual_query(history, corrected_question, max_rounds=max_rounds)
 
     state = {
-        "model": payload.model,
+        "model": resolved_model,
         "temperature": payload.temperature,
         "db": db,
         "user_question": contextual_query,

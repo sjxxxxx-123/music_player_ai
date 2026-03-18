@@ -148,7 +148,7 @@ async def _stream_sse(payload: ChatCompletionProxyRequest) -> AsyncGenerator[str
         final_data = _to_chunk_payload(
             completion_id="chatcmpl-finished",
             created=int(time.time()),
-            model=payload.model or "qwen-3.5-plus",
+            model=payload.model or "qwen3.5-plus",
             content=None,
             done=True,
         )
