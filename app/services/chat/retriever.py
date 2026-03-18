@@ -200,16 +200,45 @@ def _to_int(value: Any) -> int | None:
 
 
 def _is_logically_deleted(kb_id: int) -> bool:
+    payload = _load_kb_meta_payload(kb_id)
+    return str(payload.get("status") or "").lower() == "deleted"
+
+
+def _load_kb_meta_payload(kb_id: int) -> dict[str, Any]:
     path = _KB_META_DIR / f"{kb_id}.json"
     if not path.exists():
-        return False
+        return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return False
+        return {}
     if not isinstance(payload, dict):
+        return {}
+    return payload
+
+
+def _is_retrieval_enabled(kb_id: int) -> bool:
+    payload = _load_kb_meta_payload(kb_id)
+    status = str(payload.get("status") or "active").lower()
+    if status in {"deleted", "archived"}:
         return False
-    return str(payload.get("status") or "").lower() == "deleted"
+
+    value = payload.get("retrieval_enabled", True)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"false", "0", "off", "no"}:
+            return False
+    return True
+
+
+def _is_enabled_pinned_kb(kb_id: int) -> bool:
+    payload = _load_kb_meta_payload(kb_id)
+    is_pinned = payload.get("is_pinned", False)
+    if isinstance(is_pinned, str):
+        is_pinned = is_pinned.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(is_pinned) and _is_retrieval_enabled(kb_id)
 
 
 def _resolve_document_record(db: Session, kb_id: int, metadata: dict[str, Any]) -> Document | None:
@@ -305,11 +334,26 @@ def resolve_target_knowledge_bases(
     statement = select(KnowledgeBase)
     if current_user.role != UserRole.admin:
         statement = statement.where(KnowledgeBase.owner_id == user_id)
-    if selected:
-        statement = statement.where(KnowledgeBase.id.in_(selected))
 
-    rows = list(db.scalars(statement).all())
-    rows = [row for row in rows if not _is_logically_deleted(row.id)]
+    all_accessible_rows = list(db.scalars(statement).all())
+    all_accessible_rows = [
+        row for row in all_accessible_rows
+        if not _is_logically_deleted(row.id) and _is_retrieval_enabled(row.id)
+    ]
+
+    if selected:
+        rows = [row for row in all_accessible_rows if row.id in selected]
+    else:
+        rows = list(all_accessible_rows)
+
+    # 自动包含已启用置顶知识库（不重复）
+    existing = {row.id for row in rows}
+    pinned_rows = [row for row in all_accessible_rows if _is_enabled_pinned_kb(row.id)]
+    for row in pinned_rows:
+        if row.id not in existing:
+            rows.append(row)
+            existing.add(row.id)
+
     rows.sort(key=lambda item: item.id)
     return rows
 

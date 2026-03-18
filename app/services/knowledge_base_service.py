@@ -71,7 +71,23 @@ def _default_kb_meta(*, owner_name: str = "") -> dict:
         "owner_name": owner_name,
         "status": "active",
         "deleted_at": None,
+        "retrieval_enabled": True,
+        "is_pinned": False,
+        "scope": "general",
     }
+
+
+def _meta_bool(meta: dict, key: str, *, default: bool) -> bool:
+    value = meta.get(key)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return default
 
 
 def _load_kb_meta(kb_id: int, *, owner_name: str = "") -> dict:
@@ -154,6 +170,9 @@ def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, includ
     status = str(meta.get("status") or "active")
     if status not in {"active", "archived", "deleted"}:
         status = "active"
+    retrieval_enabled = _meta_bool(meta, "retrieval_enabled", default=True)
+    is_pinned = _meta_bool(meta, "is_pinned", default=False)
+    scope = str(meta.get("scope") or "general")
 
     return KnowledgeBaseRead(
         id=kb.id,
@@ -163,6 +182,9 @@ def _to_read_model(kb: KnowledgeBase, *, document_count: int, meta: dict, includ
         owner_name=owner_name,
         department=meta.get("department"),
         status=status,  # type: ignore[arg-type]
+        retrieval_enabled=retrieval_enabled,
+        is_pinned=is_pinned,
+        scope=scope,
         embedding_model_name=kb.embedding_model_name,
         chroma_collection_name=kb.chroma_collection_name,
         document_count=document_count,
@@ -326,12 +348,36 @@ def update_knowledge_base(
             meta["deleted_at"] = datetime.now(timezone.utc).isoformat()
         elif meta.get("deleted_at"):
             meta["deleted_at"] = None
+    if "retrieval_enabled" in patch and patch["retrieval_enabled"] is not None:
+        meta["retrieval_enabled"] = bool(patch["retrieval_enabled"])
+    if "is_pinned" in patch and patch["is_pinned"] is not None:
+        meta["is_pinned"] = bool(patch["is_pinned"])
+        if meta["is_pinned"]:
+            meta["scope"] = "pinned"
+            meta["retrieval_enabled"] = True
+        elif str(meta.get("scope") or "") == "pinned":
+            meta["scope"] = "general"
 
     _save_kb_meta(kb.id, meta)
     db.add(kb)
     db.commit()
     db.refresh(kb)
 
+    count_map = _document_count_map(db, [kb.id])
+    return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
+
+
+def get_knowledge_base_read(
+    db: Session,
+    *,
+    kb_id: int,
+    current_user: User,
+) -> KnowledgeBaseRead | None:
+    kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
+    if kb is None:
+        return None
+    owner_name = getattr(kb.owner, "username", "") if kb.owner is not None else ""
+    meta = _load_kb_meta(kb.id, owner_name=owner_name)
     count_map = _document_count_map(db, [kb.id])
     return _to_read_model(kb, document_count=count_map.get(kb.id, 0), meta=meta)
 
@@ -347,10 +393,10 @@ def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
     import logging
     logger = logging.getLogger(__name__)
     from app.services.document_service import _delete_doc_vectors
-    
+
     try:
         logger.info(f"开始强制清理会话知识库数据: kb_id={kb.id}, collection={kb.chroma_collection_name}")
-        
+
         # 1. 先逐个删除文档向量（为了彻底清理）
         documents = db.scalars(select(Document).where(Document.knowledge_base_id == kb.id)).all()
         for doc in documents:
@@ -358,7 +404,7 @@ def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
                 _delete_doc_vectors(kb.chroma_collection_name, doc.id)
             except Exception:
                 pass
-        
+
         # 2. 删除所有文档文件
         for doc in documents:
             try:
@@ -368,7 +414,7 @@ def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
                     logger.info(f"✅ 删除文档文件: {file_path}")
             except Exception as e:
                 logger.warning(f"⚠️ 删除文档文件失败: {str(e)}")
-        
+
         # 3. 删除知识库上传目录
         kb_upload_dir = BASE_DIR / "data" / "uploads" / str(kb.id)
         if kb_upload_dir.exists() and kb_upload_dir.is_dir():
@@ -377,18 +423,18 @@ def _force_delete_knowledge_base_data(db: Session, kb: KnowledgeBase):
                 logger.info(f"✅ 删除上传目录: {kb_upload_dir}")
             except Exception as e:
                 logger.warning(f"⚠️ 删除上传目录失败: {str(e)}")
-        
+
         # 4. 直接删除所有文档记录
         deleted_docs = db.execute(Document.__table__.delete().where(Document.knowledge_base_id == kb.id))
         logger.info(f"✅ 删除文档记录数: {deleted_docs.rowcount}")
-        
+
         # 5. 直接删除所有相关的聊天记录
         deleted_chat_logs = db.execute(ChatLog.__table__.delete().where(ChatLog.knowledge_base_id == kb.id))
         logger.info(f"✅ 删除聊天记录数: {deleted_chat_logs.rowcount}")
-        
+
         db.commit()
         logger.info(f"✅ 会话知识库数据强制清理完成: kb_id={kb.id}")
-        
+
     except Exception as e:
         db.rollback()
         logger.error(f"❌ 强制清理会话知识库数据失败: {str(e)}", exc_info=True)
@@ -404,7 +450,7 @@ def delete_knowledge_base(
 ) -> KnowledgeBaseDeleteResponse:
     import logging
     logger = logging.getLogger(__name__)
-    
+
     kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
     if kb is None:
         raise ValueError("知识库不存在或无权限访问")
@@ -423,7 +469,7 @@ def delete_knowledge_base(
 
     # 检查是否为会话知识库，如果是则强制清理所有相关数据
     is_conversation_kb = _is_conversation_knowledge_base(db, kb)
-    
+
     if not is_conversation_kb:
         # 普通知识库：检查是否有外部引用
         doc_count = int(db.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == kb.id)) or 0)
@@ -444,7 +490,7 @@ def delete_knowledge_base(
         collections = chroma_client.list_collections()
         collection_names = [col.name for col in collections]
         logger.info(f"当前所有向量库集合: {collection_names}")
-        
+
         if kb.chroma_collection_name in collection_names:
             chroma_client.delete_collection(name=kb.chroma_collection_name)
             logger.info(f"✅ 向量库集合删除成功: {kb.chroma_collection_name}")
@@ -698,6 +744,54 @@ def ensure_conversation_knowledge_base(
             "scope": "conversation",
             "conversation_id": conversation_id,
             "status": "active",
+            "deleted_at": None,
+            "retrieval_enabled": True,
+            "is_pinned": False,
+        }
+    )
+    _save_kb_meta(kb.id, meta)
+    return kb
+
+
+def ensure_pinned_knowledge_base(
+    db: Session,
+    *,
+    owner: User,
+    name: str | None = None,
+) -> KnowledgeBase:
+    """确保用户存在一个置顶知识库（用于默认检索）。"""
+    rows = list(db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == owner.id)).all())
+    for row in rows:
+        meta = _load_kb_meta(row.id, owner_name=owner.username)
+        status = str(meta.get("status") or "active").lower()
+        if status == "deleted":
+            continue
+        if _meta_bool(meta, "is_pinned", default=False):
+            return row
+
+    kb_name = (name or "置顶知识库").strip() or "置顶知识库"
+    created = create_knowledge_base(
+        db,
+        KnowledgeBaseCreate(
+            name=kb_name,
+            description="系统默认置顶知识库（可配置启用/禁用默认检索）",
+            owner_name=owner.username,
+        ),
+        owner_id=owner.id,
+        owner_name=owner.username,
+    )
+
+    kb = db.get(KnowledgeBase, created.id)
+    if kb is None:
+        raise ValueError("置顶知识库创建失败")
+
+    meta = _load_kb_meta(kb.id, owner_name=owner.username)
+    meta.update(
+        {
+            "scope": "pinned",
+            "status": "active",
+            "is_pinned": True,
+            "retrieval_enabled": True,
             "deleted_at": None,
         }
     )
