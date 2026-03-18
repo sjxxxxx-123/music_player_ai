@@ -32,9 +32,20 @@ class SecuritySettings(BaseModel):
     access_token_expire_minutes: int = 120
 
 
+class EmbeddingModelItem(BaseModel):
+    name: str
+    path: str
+    dimension: int | None = Field(default=None, ge=1)
+    description: str | None = None
+    backend: str = "local"
+    remote_model: str | None = None
+    enabled: bool = True
+
+
 class ModelSettings(BaseModel):
     model_root_path: str
     default_embedding_model: str
+    embedding_models: list[EmbeddingModelItem] = Field(default_factory=list)
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -116,6 +127,11 @@ class UploadSettings(BaseModel):
     )
 
 
+class TextSplitSettings(BaseModel):
+    default_chunk_size: int = Field(default=500, ge=100, le=10000)
+    default_chunk_overlap: int = Field(default=50, ge=0, le=2000)
+
+
 class CORSSettings(BaseModel):
     allow_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     allow_methods: list[str] = Field(default_factory=lambda: ["*"])
@@ -134,6 +150,7 @@ class Settings(BaseModel):
     pandas_analyzer: PandasAnalyzerSettings = Field(default_factory=PandasAnalyzerSettings)
     asr: ASRSettings = Field(default_factory=ASRSettings)
     upload: UploadSettings
+    text_split: TextSplitSettings = Field(default_factory=TextSplitSettings)
     cors: CORSSettings
 
 
@@ -171,3 +188,11 @@ def load_settings(config_path: Path | None = None) -> Settings:
 
 
 settings = load_settings()
+
+
+def reload_settings_inplace(config_path: Path | None = None) -> Settings:
+    """Reload config file and update the global settings object in-place."""
+    updated = load_settings(config_path=config_path)
+    settings.__dict__.clear()
+    settings.__dict__.update(updated.__dict__)
+    return settings
