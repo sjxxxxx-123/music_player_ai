@@ -658,7 +658,7 @@ def _ext(filename: str) -> str:
 
 def _validate_file(file: UploadFile) -> None:
     """校验文件类型"""
-    allowed_extensions = {"pdf", "docx", "txt", "md", "docs"}
+    allowed_extensions = {"pdf", "docx", "txt", "md", "docs", "csv", "xlsx", "xls"}
     ext = _ext(file.filename or "")
     if ext not in allowed_extensions:
         raise ValueError(f"不支持的文件类型 .{ext}，允许：{', '.join(sorted(allowed_extensions))}")
