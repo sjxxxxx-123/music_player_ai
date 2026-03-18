@@ -544,12 +544,73 @@ def _fetch_document_chunk_payload(
     include: list[str],
 ) -> dict[str, Any]:
     collection = get_chroma_client().get_collection(name=collection_name)
-    for where in ({"document_id": str(doc_id)}, {"doc_id": doc_id}):
+
+    def _normalize_doc_id(value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return int(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+                try:
+                    return int(text)
+                except ValueError:
+                    return None
+        return None
+
+    # 兼容不同历史写入格式：doc_id/document_id 可能是 str/int。
+    for where in (
+        {"document_id": str(doc_id)},
+        {"document_id": doc_id},
+        {"doc_id": str(doc_id)},
+        {"doc_id": doc_id},
+    ):
         payload = collection.get(where=where, include=include)
         ids = payload.get("ids") or []
         if ids:
             return payload
-    return {"ids": [], "documents": [], "metadatas": []}
+
+    # 最后兜底：通过 chunk_id 前缀或 metadata 过滤，避免 where 类型不匹配导致统计为 0。
+    full_payload = collection.get(include=include)
+    ids = list(full_payload.get("ids") or [])
+    documents = list(full_payload.get("documents") or [])
+    metadatas = list(full_payload.get("metadatas") or [])
+    prefix = f"doc{doc_id}_chunk"
+
+    selected_indexes: list[int] = []
+    for idx, chunk_id in enumerate(ids):
+        chunk_id_text = str(chunk_id)
+        if chunk_id_text.startswith(prefix):
+            selected_indexes.append(idx)
+            continue
+
+        metadata = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+        raw_doc_id = metadata.get("document_id", metadata.get("doc_id"))
+        if _normalize_doc_id(raw_doc_id) == doc_id:
+            selected_indexes.append(idx)
+
+    if not selected_indexes:
+        return {"ids": [], "documents": [], "metadatas": []}
+
+    result: dict[str, Any] = {
+        "ids": [ids[idx] for idx in selected_indexes],
+        "documents": [documents[idx] if idx < len(documents) else "" for idx in selected_indexes],
+        "metadatas": [metadatas[idx] if idx < len(metadatas) else {} for idx in selected_indexes],
+    }
+    if "embeddings" in full_payload:
+        embeddings = list(full_payload.get("embeddings") or [])
+        result["embeddings"] = [embeddings[idx] if idx < len(embeddings) else None for idx in selected_indexes]
+    if "distances" in full_payload:
+        distances = list(full_payload.get("distances") or [])
+        result["distances"] = [distances[idx] if idx < len(distances) else None for idx in selected_indexes]
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -561,10 +622,97 @@ def _delete_doc_vectors(collection_name: str, doc_id: int) -> None:
     try:
         client = get_chroma_client()
         collection = client.get_collection(name=collection_name)
-        collection.delete(where={"doc_id": doc_id})
+
+        payload = _fetch_document_chunk_payload(
+            collection_name,
+            doc_id,
+            include=["metadatas"],
+        )
+        chunk_ids = [str(item) for item in (payload.get("ids") or []) if item]
+        if chunk_ids:
+            collection.delete(ids=chunk_ids)
+
+        # 再执行 where 删除，清理可能遗漏的历史脏数据。
+        for where in (
+            {"doc_id": doc_id},
+            {"doc_id": str(doc_id)},
+            {"document_id": doc_id},
+            {"document_id": str(doc_id)},
+        ):
+            try:
+                collection.delete(where=where)
+            except Exception:
+                continue
     except Exception:
         # 集合不存在等异常时静默处理，不影响 DB 记录删除
         pass
+
+
+def get_chunk_similarity(
+    db: Session,
+    *,
+    knowledge_base_id: int,
+    document_id: int,
+    chunk_id: str,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    kb = db.get(KnowledgeBase, knowledge_base_id)
+    if kb is None:
+        raise ValueError("知识库不存在")
+
+    collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
+    seed = collection.get(ids=[chunk_id], include=["documents", "metadatas", "embeddings"])
+    seed_ids = list(seed.get("ids") or [])
+    if not seed_ids:
+        raise ValueError("文本块不存在")
+
+    seed_embeddings = list(seed.get("embeddings") or [])
+    query_embedding = seed_embeddings[0] if seed_embeddings else None
+    if query_embedding is None:
+        raise ValueError("文本块缺少向量数据")
+
+    query_rows = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=max(2, min(max(top_k, 1) + 1, 50)),
+        include=["documents", "metadatas", "distances"],
+    )
+
+    row_ids = list((query_rows.get("ids") or [[]])[0])
+    row_documents = list((query_rows.get("documents") or [[]])[0])
+    row_metadatas = list((query_rows.get("metadatas") or [[]])[0])
+    row_distances = list((query_rows.get("distances") or [[]])[0])
+
+    best_match: dict[str, Any] | None = None
+    for idx, candidate_id in enumerate(row_ids):
+        cid = str(candidate_id)
+        if cid == chunk_id:
+            continue
+        distance = float(row_distances[idx]) if idx < len(row_distances) else 1.0
+        score = max(0.0, 1.0 - distance)
+        metadata = row_metadatas[idx] if idx < len(row_metadatas) and isinstance(row_metadatas[idx], dict) else {}
+        matched_doc_raw = metadata.get("document_id", metadata.get("doc_id"))
+        try:
+            matched_doc_id = int(matched_doc_raw) if matched_doc_raw is not None else None
+        except (TypeError, ValueError):
+            matched_doc_id = None
+
+        best_match = {
+            "similarity_score": round(score, 4),
+            "matched_chunk_id": cid,
+            "matched_document_id": matched_doc_id,
+            "matched_content": str(row_documents[idx] or "") if idx < len(row_documents) else "",
+        }
+        break
+
+    return {
+        "knowledge_base_id": knowledge_base_id,
+        "document_id": document_id,
+        "chunk_id": chunk_id,
+        "similarity_score": best_match.get("similarity_score") if best_match else None,
+        "matched_chunk_id": best_match.get("matched_chunk_id") if best_match else None,
+        "matched_document_id": best_match.get("matched_document_id") if best_match else None,
+        "matched_content": best_match.get("matched_content") if best_match else None,
+    }
 
 
 def ingest_text_document(

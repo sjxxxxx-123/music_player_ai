@@ -15,6 +15,7 @@ from app.core.database import get_db
 from app.models.user import User
 from app.schemas.knowledge_base import (
     AsyncUploadAccepted,
+    ChunkSimilarityRead,
     DocumentDeleteResponse,
     DocumentChunkPreview,
     DocumentPreviewResponse,
@@ -34,6 +35,7 @@ from app.schemas.knowledge_base import (
 from app.services.document_service import (
     build_document_preview_text,
     delete_document,
+    get_chunk_similarity,
     get_document_chunk_count,
     list_documents,
     list_document_chunks,
@@ -296,6 +298,39 @@ def preview_document(
     )
 
 
+@router.get("/{knowledge_base_id}/documents/{document_id}/chunks/{chunk_id}/similarity", response_model=ChunkSimilarityRead)
+def preview_chunk_similarity(
+    knowledge_base_id: int,
+    document_id: int,
+    chunk_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> ChunkSimilarityRead:
+    from app.models.knowledge_base import KnowledgeBase
+    from app.models.user import UserRole
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if current_user.role != UserRole.admin and kb.owner_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    try:
+        payload = get_chunk_similarity(
+            db,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            chunk_id=chunk_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"相似度计算失败: {exc}") from exc
+
+    return ChunkSimilarityRead.model_validate(payload)
+
+
 @router.get("/documents/{document_id}/download")
 def download_document(
     document_id: int,
@@ -472,6 +507,8 @@ def delete_document_from_kb(
 async def creator_upload_to_kb(
     knowledge_base_id: int = Form(..., description="目标知识库ID"),
     files: List[UploadFile] = File(..., description="待上传文件"),
+    chunk_size: int = Form(default=settings.text_split.default_chunk_size, ge=100, le=10000, description="每个文本块的目标字符数"),
+    chunk_overlap: int = Form(default=settings.text_split.default_chunk_overlap, ge=0, le=2000, description="相邻文本块重叠字符数"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
@@ -491,7 +528,13 @@ async def creator_upload_to_kb(
     results = []
     for file in files:
         try:
-            doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+            doc = await upload_document(
+                db=db,
+                kb_id=knowledge_base_id,
+                file=file,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
             results.append({
                 "filename": file.filename,
                 "success": True,
@@ -522,6 +565,8 @@ async def creator_create_kb_and_upload(
     name: str = Form(..., description="知识库名称"),
     description: str = Form(None, description="知识库描述"),
     files: List[UploadFile] = File(..., description="待上传文件"),
+    chunk_size: int = Form(default=settings.text_split.default_chunk_size, ge=100, le=10000, description="每个文本块的目标字符数"),
+    chunk_overlap: int = Form(default=settings.text_split.default_chunk_overlap, ge=0, le=2000, description="相邻文本块重叠字符数"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
@@ -548,7 +593,13 @@ async def creator_create_kb_and_upload(
     results = []
     for file in files:
         try:
-            doc = await upload_document(db=db, kb_id=knowledge_base_id, file=file)
+            doc = await upload_document(
+                db=db,
+                kb_id=knowledge_base_id,
+                file=file,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
             results.append({
                 "filename": file.filename,
                 "success": True,
