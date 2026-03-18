@@ -264,6 +264,14 @@ def _load_document_with_langchain(file_path: str, ext: str) -> str:
                 jq_schema=".",
                 text_content=False
             )
+        elif ext == "doc":
+            loader = UnstructuredWordDocumentLoader(file_path=file_path)
+        elif ext == "csv":
+            from langchain_community.document_loaders import CSVLoader
+            loader = CSVLoader(file_path=file_path, encoding="utf-8")
+        elif ext in ["xlsx", "xls"]:
+            from langchain_community.document_loaders import UnstructuredExcelLoader
+            loader = UnstructuredExcelLoader(file_path=file_path)
         else:
             logger.warning(f"langchain 加载器不支持的文件类型: .{ext}")
             return None
