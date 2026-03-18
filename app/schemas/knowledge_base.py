@@ -79,6 +79,20 @@ class DocumentChunkPreview(BaseModel):
     content: str
 
 
+class ChunkSimilarityRead(BaseModel):
+    knowledge_base_id: int
+    document_id: int
+    chunk_id: str
+    similarity_score: float | None = None
+    matched_chunk_id: str | None = None
+    matched_document_id: int | None = None
+    matched_content: str | None = None
+
+
+class ChunkSimilarityQueryRequest(BaseModel):
+    query_text: str = Field(min_length=1, description="用于比较相似度的查询文本")
+
+
 class DocumentPreviewResponse(BaseModel):
     document_id: int
     knowledge_base_id: int
