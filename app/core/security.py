@@ -2,27 +2,36 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from typing import Any
+import logging
 
 from fastapi import HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
+from passlib.exc import UnknownHashError
 
 from app.core.config import settings
 
 SECRET_KEY = settings.security.jwt_secret_key
 ALGORITHM = settings.security.jwt_algorithm
 ACCESS_TOKEN_EXPIRE_MINUTES = settings.security.access_token_expire_minutes
+logger = logging.getLogger(__name__)
 
 if not SECRET_KEY:
     raise RuntimeError("JWT secret key is empty. Check config or environment variables.")
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt_sha256", "bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return pwd_context.verify(plain_password, hashed_password)
+    except (UnknownHashError, ValueError, TypeError):
+        # Some historical records may store unsupported hash formats.
+        # Treat them as auth failures instead of bubbling up internal errors.
+        logger.warning("Unsupported or malformed password hash encountered during verification.")
+        return False
 
 
 def get_password_hash(password: str) -> str:
