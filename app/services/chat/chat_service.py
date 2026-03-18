@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.chat_log import ChatLog
+from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
 from app.schemas.chat import (
     ChatCompletionRequest,
@@ -320,16 +321,11 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             "new_conversation_started": new_conversation_started,
         }
 
-    requested_kb_ids = list(payload.knowledge_base_ids or [])
-    if conversation_kb_id is not None and conversation_kb_id not in requested_kb_ids:
-        requested_kb_ids.append(conversation_kb_id)
-
-    knowledge_bases = resolve_target_knowledge_bases(
-        db=db,
-        user_id=user_id,
-        knowledge_base_id=payload.knowledge_base_id,
-        knowledge_base_ids=requested_kb_ids or None,
-    )
+    knowledge_bases = []
+    if conversation_kb_id is not None:
+        kb = db.get(KnowledgeBase, conversation_kb_id)
+        if kb is not None:
+            knowledge_bases = [kb]
     selected_kb_ids = [item.id for item in knowledge_bases]
 
     contextual_query = _build_contextual_query(history, corrected_question, max_rounds=max_rounds)
