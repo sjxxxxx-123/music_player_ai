@@ -73,6 +73,7 @@ def _to_document_read(document: object) -> DocumentRead:
     return payload
 
 
+@router.post("", response_model=KnowledgeBaseRead, include_in_schema=False)
 @router.post("/", response_model=KnowledgeBaseRead)
 def create_kb(
     payload: KnowledgeBaseCreate,
