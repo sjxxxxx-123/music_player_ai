@@ -84,6 +84,10 @@ def _scoped_conversation_id(user_id: int, conversation_id: str) -> str:
     return f"{user_id}:{conversation_id}"
 
 
+def _is_user_ai_conversation(conversation_id: str) -> bool:
+    return (conversation_id or "").strip().lower().startswith("user-ai-")
+
+
 def _build_contextual_query(history: list[ChatMessage], question: str, max_rounds: int) -> str:
     if not history:
         return question
@@ -204,13 +208,16 @@ def _ingest_turn_into_conversation_kb(
 
 def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id: int) -> dict:
     conversation_id = payload.conversation_id or uuid4().hex
+    is_user_ai = _is_user_ai_conversation(conversation_id)
+    # 用户AI先关闭会话知识库，避免检索链路覆盖工具调用结果。
+    conversation_kb_enabled = bool(payload.enable_conversation_kb and not is_user_ai)
     scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
     resolved_model = (payload.model or settings.chat.default_model).strip() or settings.chat.default_model
     conversation_kb_id = _resolve_conversation_kb_id(
         db=db,
         user_id=user_id,
         conversation_id=conversation_id,
-        enabled=payload.enable_conversation_kb,
+        enabled=conversation_kb_enabled,
     )
 
     if payload.max_rounds is not None:
@@ -246,6 +253,8 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             and len(conversation_store.get_history(scoped_conversation_id)) > 0
         ):
             conversation_id = uuid4().hex
+            is_user_ai = _is_user_ai_conversation(conversation_id)
+            conversation_kb_enabled = bool(payload.enable_conversation_kb and not is_user_ai)
             scoped_conversation_id = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
             new_conversation_started = True
             # 重新解析会话 KB（新对话）
@@ -253,7 +262,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
                 db=db,
                 user_id=user_id,
                 conversation_id=conversation_id,
-                enabled=payload.enable_conversation_kb,
+                enabled=conversation_kb_enabled,
             )
         _conversation_creator_modes[scoped_conversation_id] = creator_mode
     if payload.image_ocr_text:
@@ -335,6 +344,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
         "model": resolved_model,
         "temperature": payload.temperature,
         "db": db,
+        "is_user_ai": is_user_ai,
         "user_question": contextual_query,
         "original_question": original_question,
         "corrected_question": corrected_question,
