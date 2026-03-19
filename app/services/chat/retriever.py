@@ -243,10 +243,10 @@ def resolve_target_knowledge_bases(
 def _embed_query(query: str):
     """使用与存储时相同的模型生成查询向量"""
     from app.services.document_service import _get_embedding_model
-    
+
     model, model_type, model_backend = _get_embedding_model()
     logger.info(f"使用模型类型: {model_type} ({model_backend}) 生成查询向量")
-    
+
     if model_backend == "local":
         embedding = model.encode(
             query,

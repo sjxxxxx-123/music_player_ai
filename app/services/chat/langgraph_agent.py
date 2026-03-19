@@ -47,6 +47,7 @@ class AgentState(TypedDict):
     model: str
     temperature: float
     db: Session
+    is_user_ai: bool
 
     user_question: str
     original_question: str
@@ -161,6 +162,39 @@ def _is_netease_question(text: str) -> bool:
     has_music_object = any(obj in lowered for obj in _NETEASE_MUSIC_OBJECTS if obj != "网易云")
     
     return has_query_verb and has_music_object
+
+
+def _is_user_ai_music_query(text: str) -> bool:
+    """用户AI的兜底音乐检索判定：放宽到“搜索意图 + 音乐实体”。"""
+    lowered = (text or "").lower()
+    if not lowered.strip():
+        return False
+
+    search_hints = [
+        "搜索",
+        "搜",
+        "查",
+        "查询",
+        "找",
+        "推荐",
+        "播放",
+        "点播",
+        "听",
+        "相似",
+        "热门",
+        "榜单",
+    ]
+    music_hints = [
+        "歌",
+        "歌曲",
+        "音乐",
+        "歌手",
+        "专辑",
+        "歌词",
+        "曲目",
+        "网易云",
+    ]
+    return any(item in lowered for item in search_hints) and any(item in lowered for item in music_hints)
 
 
 def _first_positive_int_from_text(text: str) -> int | None:
@@ -604,7 +638,8 @@ def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, d
     if dataset_ref and "pandas_analyzer" in tool_names and any(item in lowered for item in data_keywords):
         return "pandas_analyzer", {"dataset_ref": dataset_ref, "question": question}
 
-    if _is_netease_question(question):
+    is_user_ai_music_query = bool(state.get("is_user_ai")) and _is_user_ai_music_query(question)
+    if _is_netease_question(question) or is_user_ai_music_query:
         maybe_id = _first_positive_int_from_text(question)
 
         if any(item in lowered for item in ["评论", "热评", "评论区", "乐评", "评价", "弹幕"]):
@@ -634,7 +669,7 @@ def _rule_pick_tool(state: AgentState, tools: list[dict]) -> tuple[str | None, d
 
         if "netease_search_song" in tool_names:
             args = {"keyword": question}
-            if state.get("knowledge_bases"):
+            if state.get("knowledge_bases") and not state.get("is_user_ai"):
                 args["knowledge_base_id"] = state["knowledge_bases"][0].id
             return "netease_search_song", args
 
@@ -736,6 +771,9 @@ def _intent_node(state: AgentState) -> AgentState:
     ):
         resolved_intent = "knowledge_query"
 
+    is_user_ai = bool(state.get("is_user_ai"))
+    is_user_ai_music_query = is_user_ai and _is_user_ai_music_query(state["corrected_question"])
+
     # If client explicitly provides tools, bias to tool_use for deterministic
     # OpenAI-style tool calling semantics.
     openai_tools = _resolve_openai_tools(state)
@@ -761,16 +799,17 @@ def _intent_node(state: AgentState) -> AgentState:
         if force_tool:
             resolved_intent = "tool_use"
 
-        if _is_netease_question(state["corrected_question"]):
-            has_netease_tool = any(
-                isinstance(t, dict)
-                and isinstance(t.get("function"), dict)
-                and isinstance(t.get("function", {}).get("name"), str)
-                and str(t.get("function", {}).get("name", "")).startswith("netease_")
-                for t in openai_tools
-            )
-            if has_netease_tool:
-                resolved_intent = "tool_use"
+        has_netease_tool = any(
+            isinstance(t, dict)
+            and isinstance(t.get("function"), dict)
+            and isinstance(t.get("function", {}).get("name"), str)
+            and str(t.get("function", {}).get("name", "")).startswith("netease_")
+            for t in openai_tools
+        )
+        if has_netease_tool and (
+            _is_netease_question(state["corrected_question"]) or is_user_ai_music_query
+        ):
+            resolved_intent = "tool_use"
 
     # 统一策略：只要存在可检索知识库，普通问答一律先走 knowledge_query。
     # tool_use / pandas_analyzer / 管理类意图保持原样。
@@ -993,7 +1032,8 @@ def _tool_use_node(state: AgentState) -> AgentState:
         return general_state
 
     question = state["corrected_question"]
-    is_netease_query = _is_netease_question(question)
+    is_user_ai = bool(state.get("is_user_ai"))
+    is_netease_query = _is_netease_question(question) or (is_user_ai and _is_user_ai_music_query(question))
 
     state["citations"] = []
     state["sources"] = []
@@ -1035,8 +1075,15 @@ def _tool_use_node(state: AgentState) -> AgentState:
     parsed_arguments = parse_tool_arguments(tool_call["function"]["arguments"])
     is_netease_tool = picked_name.startswith("netease_")
     if is_netease_tool:
-        parsed_arguments.setdefault("auto_ingest_to_kb", True)
-        if "knowledge_base_id" not in parsed_arguments and state.get("knowledge_bases"):
+        if is_user_ai:
+            parsed_arguments["auto_ingest_to_kb"] = False
+        else:
+            parsed_arguments.setdefault("auto_ingest_to_kb", True)
+        if (
+            not is_user_ai
+            and "knowledge_base_id" not in parsed_arguments
+            and state.get("knowledge_bases")
+        ):
             parsed_arguments["knowledge_base_id"] = state["knowledge_bases"][0].id
 
     if not tool_registry.has_tool(picked_name):
@@ -1073,7 +1120,7 @@ def _tool_use_node(state: AgentState) -> AgentState:
             tool_markdown = str(execution.get("output_markdown") or "## 网易云工具执行结果\n执行完成。")
             tool_markdown = _normalize_markdown(tool_markdown)
 
-            if state.get("knowledge_bases"):
+            if state.get("knowledge_bases") and not is_user_ai:
                 raw_tool_result = json.dumps(execution.get("result", {}), ensure_ascii=False)
                 state["user_question"] = (
                     state["user_question"]
