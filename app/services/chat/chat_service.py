@@ -331,11 +331,21 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             "new_conversation_started": new_conversation_started,
         }
 
-    knowledge_bases = []
-    if conversation_kb_id is not None:
-        kb = db.get(KnowledgeBase, conversation_kb_id)
-        if kb is not None:
-            knowledge_bases = [kb]
+    knowledge_bases = resolve_target_knowledge_bases(
+        db=db,
+        user_id=user_id,
+        knowledge_base_id=payload.knowledge_base_id,
+        knowledge_base_ids=payload.knowledge_base_ids,
+        enable_pinned_kb=payload.enable_pinned_kb,
+    )
+    
+    if payload.enable_conversation_kb and conversation_kb_id is not None:
+        conv_kb = db.get(KnowledgeBase, conversation_kb_id)
+        if conv_kb is not None:
+            existing_ids = {kb.id for kb in knowledge_bases}
+            if conv_kb.id not in existing_ids:
+                knowledge_bases.append(conv_kb)
+    
     selected_kb_ids = [item.id for item in knowledge_bases]
 
     contextual_query = _build_contextual_query(history, corrected_question, max_rounds=max_rounds)
