@@ -18,6 +18,7 @@ from app.schemas.knowledge_base import (
     ChunkSimilarityQueryRequest,
     ChunkSimilarityRead,
     DocumentDeleteResponse,
+    DocumentTextUpdateRequest,
     DocumentChunkPreview,
     DocumentPreviewResponse,
     DocumentRead,
@@ -31,18 +32,23 @@ from app.schemas.knowledge_base import (
     SourcesYamlUpdateResponse,
     KnowledgeBaseUpdate,
     VectorJobRead,
+    VectorOptimizationPreviewRead,
+    VectorOptimizationRequest,
     VectorReindexRequest,
 )
 from app.services.document_service import (
     build_document_preview_text,
     delete_document,
+    get_chunk_similarity,
     get_chunk_similarity_by_query_text,
     get_document_chunk_count,
     list_documents,
     list_document_chunks,
+    preview_vector_optimization,
+    update_document_text,
     upload_document,
 )
-from app.services.vector_job_service import create_reindex_job, create_upload_job, get_job
+from app.services.vector_job_service import create_optimize_job, create_reindex_job, create_upload_job, get_job
 from app.services.knowledge_base_service import (
     clone_knowledge_base,
     create_knowledge_base,
@@ -331,12 +337,12 @@ def preview_chunk_similarity(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
-        similarity_payload = get_chunk_similarity_by_query_text(
+        similarity_payload = get_chunk_similarity(
             db,
             knowledge_base_id=knowledge_base_id,
             document_id=document_id,
             chunk_id=chunk_id,
-            query_text=payload.query_text,
+            top_k=payload.top_k,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -440,6 +446,65 @@ def trigger_reindex_job(
     return VectorJobRead.model_validate(job)
 
 
+@router.post("/vector-jobs/optimize-preview", response_model=VectorOptimizationPreviewRead)
+def preview_optimize_job(
+    payload: VectorOptimizationRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> VectorOptimizationPreviewRead:
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if not _can_manage_kb(current_user, kb.owner_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    try:
+        result = preview_vector_optimization(
+            db,
+            knowledge_base_id=payload.knowledge_base_id,
+            document_id=payload.document_id,
+            normalize_vectors=payload.normalize_vectors,
+            dedupe_mode=payload.dedupe_mode,
+            similarity_threshold=payload.similarity_threshold,
+            max_scan=payload.max_scan,
+            sample_group_limit=payload.sample_group_limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return VectorOptimizationPreviewRead.model_validate(result)
+
+
+@router.post("/vector-jobs/optimize", response_model=VectorJobRead, status_code=status.HTTP_202_ACCEPTED)
+def trigger_optimize_job(
+    payload: VectorOptimizationRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> VectorJobRead:
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if not _can_manage_kb(current_user, kb.owner_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    job = create_optimize_job(
+        kb_id=payload.knowledge_base_id,
+        document_id=payload.document_id,
+        normalize_vectors=payload.normalize_vectors,
+        dedupe_mode=payload.dedupe_mode,
+        similarity_threshold=payload.similarity_threshold,
+        max_scan=payload.max_scan,
+        sample_group_limit=payload.sample_group_limit,
+        requested_by=current_user.id,
+    )
+    return VectorJobRead.model_validate(job)
+
+
 @router.get("/vector-jobs/{job_id}", response_model=VectorJobRead)
 def get_vector_job_status(
     job_id: str,
@@ -508,6 +573,49 @@ def delete_document_from_kb(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
 
     return DocumentDeleteResponse(document_id=document_id, success=True)
+
+
+@router.patch("/{knowledge_base_id}/documents/{document_id}", response_model=DocumentRead)
+def patch_document_text_in_kb(
+    knowledge_base_id: int,
+    document_id: int,
+    payload: DocumentTextUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> DocumentRead:
+    """手动更新文档文本并自动重建向量。"""
+    from app.models.knowledge_base import KnowledgeBase
+    from sqlalchemy import select
+
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
+    if kb is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    if not _can_manage_kb(current_user, kb.owner_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
+
+    try:
+        doc = update_document_text(
+            db=db,
+            kb_id=knowledge_base_id,
+            doc_id=document_id,
+            text=payload.text,
+            title=payload.title,
+            chunk_size=payload.chunk_size,
+            chunk_overlap=payload.chunk_overlap,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        if detail in {"知识库不存在", "文档不存在"}:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+
+    result = _to_document_read(doc)
+    return result.model_copy(
+        update={
+            "file_size": _get_file_size(result.file_path),
+            "chunk_count": get_document_chunk_count(db=db, document=doc),
+        }
+    )
 
 
 # ========== 创作者界面API ==========
