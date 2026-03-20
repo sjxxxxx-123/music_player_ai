@@ -59,16 +59,11 @@ from app.services.knowledge_base_service import (
     list_knowledge_bases,
     update_knowledge_base,
 )
+from app.services.permission_service import can_edit_kb
 from app.services.pinned_kb_ingestion_service import sync_pinned_kb_from_sources
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
-
-
-def _can_manage_kb(current_user: User, owner_id: int) -> bool:
-    if current_user.role in {UserRole.admin, UserRole.kb_admin}:
-        return True
-    return owner_id == current_user.id
 
 
 def _can_view_vector_job(current_user: User, requested_by: int | None) -> bool:
@@ -333,7 +328,7 @@ def preview_chunk_similarity(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
@@ -393,7 +388,7 @@ async def upload_document_to_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     if async_index:
@@ -435,7 +430,7 @@ def trigger_reindex_job(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     job = create_reindex_job(
@@ -458,7 +453,7 @@ def preview_optimize_job(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
@@ -489,7 +484,7 @@ def trigger_optimize_job(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == payload.knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     job = create_optimize_job(
@@ -533,7 +528,7 @@ def list_documents_in_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     docs = list_documents(db=db, kb_id=knowledge_base_id)
@@ -565,7 +560,7 @@ def delete_document_from_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     deleted = delete_document(db=db, kb_id=knowledge_base_id, doc_id=document_id)
@@ -590,7 +585,7 @@ def patch_document_text_in_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     try:
@@ -638,7 +633,7 @@ async def creator_upload_to_kb(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     # 逐个上传文件
