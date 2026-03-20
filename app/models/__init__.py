@@ -8,6 +8,7 @@ from app.models.conversation_memory import (
 from app.models.document import Document
 from app.models.feedback import ConversationFeedback
 from app.models.knowledge_base import KnowledgeBase
+from app.models.rbac import KnowledgeBasePermission, Permission, Role, RolePermission, UserRoleAssignment
 from app.models.user import User, UserRole
 
 __all__ = [
@@ -21,4 +22,9 @@ __all__ = [
     "ConversationMemoryState",
     "ConversationRuntimeConfig",
     "ConversationFeedback",
+    "Role",
+    "Permission",
+    "RolePermission",
+    "UserRoleAssignment",
+    "KnowledgeBasePermission",
 ]

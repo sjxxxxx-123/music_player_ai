@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.models import Base
 from app.services.auth_service import ensure_admin_user
+from app.services.permission_service import ensure_builtin_rbac
 
 app = FastAPI(title=settings.app.name, version=settings.app.version)
 
@@ -24,6 +25,7 @@ app.add_middleware(
 def on_startup() -> None:
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
+        ensure_builtin_rbac(db)
         ensure_admin_user(db)
     
     # 检查 Embedding 模型和 Chroma 维度一致性

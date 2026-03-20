@@ -18,6 +18,7 @@ from app.models.chat_log import ChatLog
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
+from app.services.permission_service import can_edit_kb, can_view_kb, list_accessible_kb_ids
 from app.schemas.knowledge_base import (
     KnowledgeBaseCloneRequest,
     KnowledgeBaseCreate,
@@ -200,10 +201,10 @@ def _is_kb_supervisor(role: UserRole) -> bool:
 
 
 def _query_accessible_kb(db: Session, *, kb_id: int, current_user: User) -> KnowledgeBase | None:
-    statement = select(KnowledgeBase).where(KnowledgeBase.id == kb_id)
-    if not _is_kb_supervisor(current_user.role):
-        statement = statement.where(KnowledgeBase.owner_id == current_user.id)
-    return db.scalar(statement)
+    kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    if kb is None:
+        return None
+    return kb if can_view_kb(db, current_user=current_user, kb=kb) else None
 
 
 def _find_conversation_kb(db: Session, *, owner_id: int, conversation_id: str) -> KnowledgeBase | None:
@@ -276,7 +277,14 @@ def list_knowledge_bases(
 ) -> list[KnowledgeBaseRead]:
     statement = select(KnowledgeBase)
     if not _is_kb_supervisor(current_role):
-        statement = statement.where(KnowledgeBase.owner_id == current_user_id)
+        current_user = db.get(User, current_user_id)
+        if current_user is None:
+            return []
+        accessible_ids = list_accessible_kb_ids(db, current_user=current_user, edit=False)
+        if accessible_ids is not None:
+            if not accessible_ids:
+                return []
+            statement = statement.where(KnowledgeBase.id.in_(accessible_ids))
 
     if query.name:
         statement = statement.where(KnowledgeBase.name.ilike(f"%{query.name}%"))
@@ -320,6 +328,8 @@ def update_knowledge_base(
 ) -> KnowledgeBaseRead:
     kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
     if kb is None:
+        raise ValueError("知识库不存在或无权限访问")
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise ValueError("知识库不存在或无权限访问")
 
     patch = payload.model_dump(exclude_unset=True)
@@ -457,6 +467,8 @@ def delete_knowledge_base(
 
     kb = _query_accessible_kb(db, kb_id=kb_id, current_user=current_user)
     if kb is None:
+        raise ValueError("知识库不存在或无权限访问")
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise ValueError("知识库不存在或无权限访问")
 
     if mode == "logical":
@@ -686,14 +698,13 @@ def clone_knowledge_base(
 
 
 def get_document_for_user(db: Session, current_user: User, document_id: int) -> Document | None:
-    statement = (
-        select(Document)
-        .join(KnowledgeBase, KnowledgeBase.id == Document.knowledge_base_id)
-        .where(Document.id == document_id)
-    )
-    if not _is_kb_supervisor(current_user.role):
-        statement = statement.where(KnowledgeBase.owner_id == current_user.id)
-    return db.scalar(statement)
+    document = db.scalar(select(Document).where(Document.id == document_id))
+    if document is None:
+        return None
+    kb = db.get(KnowledgeBase, document.knowledge_base_id)
+    if kb is None:
+        return None
+    return document if can_view_kb(db, current_user=current_user, kb=kb) else None
 
 
 def build_document_preview_text(document: Document, max_chars: int = 4000) -> str | None:
