@@ -271,3 +271,79 @@ def create_reindex_job(
     )
     _start_thread(_reindex_job_worker, job["job_id"], kb_id, document_id)
     return job
+
+
+def _optimize_job_worker(
+    job_id: str,
+    kb_id: int,
+    document_id: int | None,
+    normalize_vectors: bool,
+    dedupe_mode: str,
+    similarity_threshold: float,
+    max_scan: int,
+    sample_group_limit: int,
+) -> None:
+    _set_job(job_id, status="running", progress=5, message="开始优化任务")
+    db = SessionLocal()
+
+    try:
+        kb = db.get(KnowledgeBase, kb_id)
+        if kb is None:
+            raise ValueError("知识库不存在")
+
+        _set_job(job_id, progress=20, message="分析向量与重复文本")
+        result = document_service.optimize_vectors(
+            db,
+            knowledge_base_id=kb_id,
+            document_id=document_id,
+            normalize_vectors=normalize_vectors,
+            dedupe_mode=dedupe_mode,
+            similarity_threshold=similarity_threshold,
+            max_scan=max_scan,
+            sample_group_limit=sample_group_limit,
+        )
+
+        _set_job(job_id, progress=95, message="写入优化结果")
+        _complete_job(job_id, result=result)
+    except Exception as exc:
+        _fail_job(job_id, message=str(exc))
+    finally:
+        db.close()
+
+
+def create_optimize_job(
+    *,
+    kb_id: int,
+    document_id: int | None,
+    normalize_vectors: bool,
+    dedupe_mode: str,
+    similarity_threshold: float,
+    max_scan: int,
+    sample_group_limit: int,
+    requested_by: int,
+) -> dict[str, Any]:
+    job = _create_job(
+        job_type="optimize",
+        requested_by=requested_by,
+        payload={
+            "knowledge_base_id": kb_id,
+            "document_id": document_id,
+            "normalize_vectors": normalize_vectors,
+            "dedupe_mode": dedupe_mode,
+            "similarity_threshold": similarity_threshold,
+            "max_scan": max_scan,
+            "sample_group_limit": sample_group_limit,
+        },
+    )
+    _start_thread(
+        _optimize_job_worker,
+        job["job_id"],
+        kb_id,
+        document_id,
+        normalize_vectors,
+        dedupe_mode,
+        similarity_threshold,
+        max_scan,
+        sample_group_limit,
+    )
+    return job

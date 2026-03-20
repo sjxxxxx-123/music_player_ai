@@ -90,7 +90,8 @@ class ChunkSimilarityRead(BaseModel):
 
 
 class ChunkSimilarityQueryRequest(BaseModel):
-    query_text: str = Field(min_length=1, description="用于比较相似度的查询文本")
+    query_text: str | None = Field(default=None, description="已弃用：历史上用于比较相似度的查询文本")
+    top_k: int = Field(default=5, ge=1, le=50, description="检索候选数量（排除自身后返回最相似项）")
 
 
 class DocumentPreviewResponse(BaseModel):
@@ -122,6 +123,13 @@ class DocumentRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class DocumentTextUpdateRequest(BaseModel):
+    text: str = Field(min_length=1, description="更新后的文档文本内容")
+    title: str | None = Field(default=None, min_length=1, max_length=255, description="可选：更新文档标题")
+    chunk_size: int | None = Field(default=None, ge=100, le=10000, description="可选：文本分块大小")
+    chunk_overlap: int | None = Field(default=None, ge=0, le=2000, description="可选：文本分块重叠大小")
+
+
 class DocumentDeleteResponse(BaseModel):
     document_id: int
     success: bool
@@ -145,6 +153,63 @@ class VectorJobRead(BaseModel):
 class VectorReindexRequest(BaseModel):
     knowledge_base_id: int
     document_id: int | None = None
+
+
+class VectorOptimizationRequest(BaseModel):
+    knowledge_base_id: int
+    document_id: int | None = None
+    normalize_vectors: bool = Field(default=True, description="是否执行向量 L2 归一化")
+    dedupe_mode: Literal["exact", "semantic", "both", "off"] = Field(
+        default="both",
+        description="去重模式：exact=精确文本去重，semantic=语义去重，both=两者都做，off=仅归一化",
+    )
+    similarity_threshold: float = Field(default=0.92, ge=0.5, le=0.999, description="语义去重相似度阈值")
+    max_scan: int = Field(default=20000, ge=100, le=200000, description="本次最多扫描的向量块数量")
+    sample_group_limit: int = Field(default=20, ge=1, le=100, description="预览返回的重复组样例数量")
+
+
+class VectorOptimizationGroupSample(BaseModel):
+    keep_chunk_id: str
+    keep_document_id: int | None = None
+    keep_quality_score: float
+    delete_chunk_ids: list[str] = Field(default_factory=list)
+    reason: Literal["exact", "semantic"]
+    average_similarity: float | None = None
+    sample_text: str | None = None
+
+
+class VectorOptimizationPreviewRead(BaseModel):
+    knowledge_base_id: int
+    document_id: int | None = None
+    normalize_vectors: bool
+    dedupe_mode: Literal["exact", "semantic", "both", "off"]
+    similarity_threshold: float
+    scanned_chunks: int
+    truncated: bool
+    estimated_total_chunks: int
+    estimated_duplicate_chunks: int
+    estimated_delete_chunks: int
+    estimated_keep_chunks: int
+    estimated_normalized_chunks: int
+    sample_groups: list[VectorOptimizationGroupSample] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VectorOptimizationResultRead(BaseModel):
+    knowledge_base_id: int
+    document_id: int | None = None
+    normalize_vectors: bool
+    dedupe_mode: Literal["exact", "semantic", "both", "off"]
+    similarity_threshold: float
+    scanned_chunks: int
+    truncated: bool
+    before_chunks: int
+    after_chunks: int
+    deleted_chunks: int
+    normalized_chunks: int
+    kept_chunks: int
+    warnings: list[str] = Field(default_factory=list)
+    sample_groups: list[VectorOptimizationGroupSample] = Field(default_factory=list)
 
 
 class AsyncUploadAccepted(BaseModel):

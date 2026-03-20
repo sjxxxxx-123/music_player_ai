@@ -19,8 +19,9 @@ from datetime import datetime, timezone
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import numpy as np
 import torch
 from fastapi import UploadFile
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -510,7 +511,12 @@ def _load_document_text(file_path: str) -> str | None:
     try:
         text = parse_document(str(path), path.name).strip()
     except Exception:
-        return None
+        # 兼容历史数据：若扩展名与真实内容不一致（如 .pdf 中存的是纯文本），尝试按文本兜底读取。
+        try:
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return None
 
     return text or None
 
@@ -621,6 +627,30 @@ def _get_document_collection_name(db: Session, document: Document) -> str | None
     return kb.chroma_collection_name
 
 
+def _to_list_safe(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (tuple, set)):
+        return list(value)
+    if isinstance(value, (str, bytes)):
+        return [value]
+    try:
+        return list(value)
+    except TypeError:
+        return [value]
+
+
+def _first_row_list_safe(value: Any) -> list[Any]:
+    rows = _to_list_safe(value)
+    if not rows:
+        return []
+    return _to_list_safe(rows[0])
+
+
 def _fetch_document_chunk_payload(
     collection_name: str,
     doc_id: int,
@@ -657,15 +687,15 @@ def _fetch_document_chunk_payload(
         {"doc_id": doc_id},
     ):
         payload = collection.get(where=where, include=include)
-        ids = payload.get("ids") or []
+        ids = _to_list_safe(payload.get("ids"))
         if ids:
             return payload
 
     # 最后兜底：通过 chunk_id 前缀或 metadata 过滤，避免 where 类型不匹配导致统计为 0。
     full_payload = collection.get(include=include)
-    ids = list(full_payload.get("ids") or [])
-    documents = list(full_payload.get("documents") or [])
-    metadatas = list(full_payload.get("metadatas") or [])
+    ids = _to_list_safe(full_payload.get("ids"))
+    documents = _to_list_safe(full_payload.get("documents"))
+    metadatas = _to_list_safe(full_payload.get("metadatas"))
     prefix = f"doc{doc_id}_chunk"
 
     selected_indexes: list[int] = []
@@ -689,10 +719,10 @@ def _fetch_document_chunk_payload(
         "metadatas": [metadatas[idx] if idx < len(metadatas) else {} for idx in selected_indexes],
     }
     if "embeddings" in full_payload:
-        embeddings = list(full_payload.get("embeddings") or [])
+        embeddings = _to_list_safe(full_payload.get("embeddings"))
         result["embeddings"] = [embeddings[idx] if idx < len(embeddings) else None for idx in selected_indexes]
     if "distances" in full_payload:
-        distances = list(full_payload.get("distances") or [])
+        distances = _to_list_safe(full_payload.get("distances"))
         result["distances"] = [distances[idx] if idx < len(distances) else None for idx in selected_indexes]
     return result
 
@@ -712,7 +742,7 @@ def _delete_doc_vectors(collection_name: str, doc_id: int) -> None:
             doc_id,
             include=["metadatas"],
         )
-        chunk_ids = [str(item) for item in (payload.get("ids") or []) if item]
+        chunk_ids = [str(item) for item in _to_list_safe(payload.get("ids")) if item]
         if chunk_ids:
             collection.delete(ids=chunk_ids)
 
@@ -746,14 +776,24 @@ def get_chunk_similarity(
 
     collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
     seed = collection.get(ids=[chunk_id], include=["documents", "metadatas", "embeddings"])
-    seed_ids = list(seed.get("ids") or [])
+    seed_ids = _to_list_safe(seed.get("ids"))
     if not seed_ids:
         raise ValueError("文本块不存在")
 
-    seed_embeddings = list(seed.get("embeddings") or [])
-    query_embedding = seed_embeddings[0] if seed_embeddings else None
-    if query_embedding is None:
+    seed_embeddings = _to_list_safe(seed.get("embeddings"))
+    # 安全地获取第一个向量，处理 numpy 数组
+    if len(seed_embeddings) == 0:
         raise ValueError("文本块缺少向量数据")
+    
+    query_embedding_raw = seed_embeddings[0]
+    if query_embedding_raw is None:
+        raise ValueError("文本块缺少向量数据")
+    
+    # 将 numpy 数组转换为列表以确保兼容性
+    if isinstance(query_embedding_raw, np.ndarray):
+        query_embedding = query_embedding_raw.tolist()
+    else:
+        query_embedding = list(query_embedding_raw) if not isinstance(query_embedding_raw, list) else query_embedding_raw
 
     query_rows = collection.query(
         query_embeddings=[query_embedding],
@@ -761,10 +801,10 @@ def get_chunk_similarity(
         include=["documents", "metadatas", "distances"],
     )
 
-    row_ids = list((query_rows.get("ids") or [[]])[0])
-    row_documents = list((query_rows.get("documents") or [[]])[0])
-    row_metadatas = list((query_rows.get("metadatas") or [[]])[0])
-    row_distances = list((query_rows.get("distances") or [[]])[0])
+    row_ids = _first_row_list_safe(query_rows.get("ids"))
+    row_documents = _first_row_list_safe(query_rows.get("documents"))
+    row_metadatas = _first_row_list_safe(query_rows.get("metadatas"))
+    row_distances = _first_row_list_safe(query_rows.get("distances"))
 
     best_match: dict[str, Any] | None = None
     for idx, candidate_id in enumerate(row_ids):
@@ -811,13 +851,32 @@ def _embed_query_text(query_text: str) -> list[float]:
         return vector.tolist()
 
     if hasattr(model, "embed_query"):
-        return list(model.embed_query(query_text))
+        result = model.embed_query(query_text)
+        if result is None:
+            return []
+        if isinstance(result, np.ndarray):
+            return result.tolist()
+        return list(result)
 
     if hasattr(model, "embed_documents"):
         vectors = model.embed_documents([query_text])
-        if not vectors:
+        # 避免对 numpy 数组做布尔判断，统一使用显式空值/长度检查
+        if vectors is None:
             raise ValueError("查询文本向量化失败")
-        return list(vectors[0])
+        if isinstance(vectors, np.ndarray):
+            if vectors.size == 0:
+                raise ValueError("查询文本向量化失败")
+            first_vector = vectors[0]
+        else:
+            if len(vectors) == 0:
+                raise ValueError("查询文本向量化失败")
+            first_vector = vectors[0]
+        if first_vector is None:
+            raise ValueError("查询文本向量化失败")
+        # 处理 numpy 数组或其他类型
+        if isinstance(first_vector, np.ndarray):
+            return first_vector.tolist()
+        return list(first_vector)
 
     raise ValueError("当前 Embedding 模型不支持向量化接口")
 
@@ -839,6 +898,410 @@ def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return dot / (math.sqrt(norm_a) * math.sqrt(norm_b))
 
 
+def _normalize_text_for_dedupe(text: str) -> str:
+    normalized = (text or "").strip().lower()
+    if not normalized:
+        return ""
+    normalized = re.sub(r"\s+", " ", normalized)
+    return normalized
+
+
+def _coerce_vector(raw: Any) -> list[float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, np.ndarray):
+        if raw.size == 0:
+            return None
+        return [float(v) for v in raw.tolist()]
+    if isinstance(raw, list):
+        if len(raw) == 0:
+            return None
+        return [float(v) for v in raw]
+    if isinstance(raw, tuple):
+        if len(raw) == 0:
+            return None
+        return [float(v) for v in list(raw)]
+    try:
+        converted = list(raw)
+    except TypeError:
+        return None
+    if len(converted) == 0:
+        return None
+    return [float(v) for v in converted]
+
+
+def _vector_norm(vec: list[float] | None) -> float:
+    if vec is None or len(vec) == 0:
+        return 0.0
+    total = 0.0
+    for value in vec:
+        total += float(value) * float(value)
+    return math.sqrt(total)
+
+
+def _l2_normalize_vector(vec: list[float] | None) -> list[float] | None:
+    if vec is None or len(vec) == 0:
+        return None
+    norm = _vector_norm(vec)
+    if norm <= 0.0:
+        return None
+    return [float(v) / norm for v in vec]
+
+
+def _metadata_doc_id(metadata: dict[str, Any] | None) -> int | None:
+    if not isinstance(metadata, dict):
+        return None
+    raw = metadata.get("document_id", metadata.get("doc_id"))
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_similarity(vec_a: list[float] | None, vec_b: list[float] | None) -> float:
+    if vec_a is None or vec_b is None:
+        return 0.0
+    if len(vec_a) == 0 or len(vec_b) == 0:
+        return 0.0
+    if len(vec_a) != len(vec_b):
+        return 0.0
+    try:
+        return max(0.0, min(1.0, float(_cosine_similarity(vec_a, vec_b))))
+    except Exception:
+        return 0.0
+
+
+def _build_quality_scores(items: list[dict[str, Any]]) -> dict[str, float]:
+    scores: dict[str, float] = {}
+    for idx, item in enumerate(items):
+        item_id = str(item["chunk_id"])
+        text = str(item.get("text") or "")
+        own_vec = item.get("vector")
+
+        sim_sum = 0.0
+        sim_count = 0
+        for jdx, other in enumerate(items):
+            if idx == jdx:
+                continue
+            sim_sum += _safe_similarity(own_vec, other.get("vector"))
+            sim_count += 1
+
+        avg_sim = (sim_sum / sim_count) if sim_count > 0 else 1.0
+        length_bonus = min(len(text), 1000) / 100000.0
+        scores[item_id] = avg_sim + length_bonus
+    return scores
+
+
+def _build_vector_optimization_plan(
+    db: Session,
+    *,
+    knowledge_base_id: int,
+    document_id: int | None,
+    normalize_vectors: bool,
+    dedupe_mode: Literal["exact", "semantic", "both", "off"],
+    similarity_threshold: float,
+    max_scan: int,
+    sample_group_limit: int,
+) -> dict[str, Any]:
+    kb = db.get(KnowledgeBase, knowledge_base_id)
+    if kb is None:
+        raise ValueError("知识库不存在")
+
+    if dedupe_mode not in {"exact", "semantic", "both", "off"}:
+        raise ValueError("dedupe_mode 不合法")
+
+    collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
+    payload = collection.get(include=["documents", "metadatas", "embeddings"])
+
+    ids = [str(v) for v in _to_list_safe(payload.get("ids"))]
+    documents = _to_list_safe(payload.get("documents"))
+    metadatas = _to_list_safe(payload.get("metadatas"))
+    embeddings = _to_list_safe(payload.get("embeddings"))
+
+    items: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    for idx, chunk_id in enumerate(ids):
+        metadata = metadatas[idx] if idx < len(metadatas) and isinstance(metadatas[idx], dict) else {}
+        item_doc_id = _metadata_doc_id(metadata)
+        if document_id is not None and item_doc_id != document_id:
+            continue
+
+        text = str(documents[idx] or "") if idx < len(documents) else ""
+        vector_raw = embeddings[idx] if idx < len(embeddings) else None
+        vector = _coerce_vector(vector_raw)
+        normalized_vector = _l2_normalize_vector(vector)
+        original_norm = _vector_norm(vector)
+        need_normalize = bool(
+            normalize_vectors
+            and vector is not None
+            and normalized_vector is not None
+            and abs(original_norm - 1.0) > 1e-3
+        )
+
+        items.append(
+            {
+                "chunk_id": chunk_id,
+                "doc_id": item_doc_id,
+                "metadata": metadata,
+                "text": text,
+                "text_norm": _normalize_text_for_dedupe(text),
+                "vector": normalized_vector if normalized_vector is not None else vector,
+                "normalize_target": normalized_vector,
+                "need_normalize": need_normalize,
+            }
+        )
+
+        if len(items) >= max_scan:
+            break
+
+    if not items:
+        raise ValueError("未找到可优化的向量块")
+
+    total_scope = len(items)
+    truncated = total_scope < (len(ids) if document_id is None else 10**9)
+    if truncated:
+        warnings.append("本次扫描被 max_scan 限制，结果仅覆盖部分向量块")
+
+    delete_ids: set[str] = set()
+    groups: list[dict[str, Any]] = []
+
+    def _append_group(reason: Literal["exact", "semantic"], group_items: list[dict[str, Any]]) -> None:
+        if len(group_items) <= 1:
+            return
+
+        score_map = _build_quality_scores(group_items)
+        sorted_items = sorted(
+            group_items,
+            key=lambda item: (score_map.get(str(item["chunk_id"]), 0.0), -len(str(item.get("text") or "")), str(item["chunk_id"])),
+            reverse=True,
+        )
+        keep_item = sorted_items[0]
+        keep_id = str(keep_item["chunk_id"])
+        keep_score = float(score_map.get(keep_id, 0.0))
+
+        avg_sim = None
+        if reason == "semantic":
+            sims: list[float] = []
+            for item in group_items:
+                cid = str(item["chunk_id"])
+                if cid == keep_id:
+                    continue
+                sims.append(_safe_similarity(keep_item.get("vector"), item.get("vector")))
+            if sims:
+                avg_sim = round(sum(sims) / len(sims), 4)
+
+        delete_chunk_ids: list[str] = []
+        for item in sorted_items[1:]:
+            cid = str(item["chunk_id"])
+            if cid not in delete_ids:
+                delete_ids.add(cid)
+                delete_chunk_ids.append(cid)
+
+        if delete_chunk_ids:
+            groups.append(
+                {
+                    "keep_chunk_id": keep_id,
+                    "keep_document_id": keep_item.get("doc_id"),
+                    "keep_quality_score": round(keep_score, 6),
+                    "delete_chunk_ids": delete_chunk_ids,
+                    "reason": reason,
+                    "average_similarity": avg_sim,
+                    "sample_text": str(keep_item.get("text") or "")[:200],
+                }
+            )
+
+    if dedupe_mode in {"exact", "both"}:
+        by_text: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            key = str(item.get("text_norm") or "")
+            if not key:
+                continue
+            by_text.setdefault(key, []).append(item)
+
+        for grouped in by_text.values():
+            if len(grouped) > 1:
+                _append_group("exact", grouped)
+
+    if dedupe_mode in {"semantic", "both"}:
+        candidates = [
+            item
+            for item in items
+            if str(item["chunk_id"]) not in delete_ids and item.get("vector") is not None
+        ]
+        used: set[str] = set()
+
+        for idx, seed in enumerate(candidates):
+            seed_id = str(seed["chunk_id"])
+            if seed_id in used:
+                continue
+            cluster = [seed]
+            used.add(seed_id)
+            seed_vector = seed.get("vector")
+
+            for jdx in range(idx + 1, len(candidates)):
+                other = candidates[jdx]
+                other_id = str(other["chunk_id"])
+                if other_id in used:
+                    continue
+                score = _safe_similarity(seed_vector, other.get("vector"))
+                if score >= similarity_threshold:
+                    cluster.append(other)
+                    used.add(other_id)
+
+            if len(cluster) > 1:
+                _append_group("semantic", cluster)
+
+    normalize_updates: list[tuple[str, list[float]]] = []
+    if normalize_vectors:
+        for item in items:
+            cid = str(item["chunk_id"])
+            if cid in delete_ids:
+                continue
+            if not bool(item.get("need_normalize")):
+                continue
+            target = item.get("normalize_target")
+            if target is None:
+                continue
+            normalize_updates.append((cid, target))
+
+    groups.sort(key=lambda g: len(g.get("delete_chunk_ids", [])), reverse=True)
+    sampled_groups = groups[:sample_group_limit]
+
+    if dedupe_mode == "off" and not normalize_vectors:
+        warnings.append("当前配置不会产生任何优化动作")
+
+    if dedupe_mode in {"semantic", "both"}:
+        vector_count = sum(1 for item in items if item.get("vector") is not None)
+        if vector_count < 2:
+            warnings.append("可用于语义去重的向量不足，未执行语义去重")
+
+    return {
+        "kb": kb,
+        "collection_name": kb.chroma_collection_name,
+        "knowledge_base_id": knowledge_base_id,
+        "document_id": document_id,
+        "normalize_vectors": normalize_vectors,
+        "dedupe_mode": dedupe_mode,
+        "similarity_threshold": similarity_threshold,
+        "scanned_chunks": total_scope,
+        "truncated": truncated,
+        "estimated_total_chunks": total_scope,
+        "estimated_duplicate_chunks": len(delete_ids),
+        "estimated_delete_chunks": len(delete_ids),
+        "estimated_keep_chunks": max(0, total_scope - len(delete_ids)),
+        "estimated_normalized_chunks": len(normalize_updates),
+        "sample_groups": sampled_groups,
+        "warnings": warnings,
+        "delete_ids": sorted(delete_ids),
+        "normalize_updates": normalize_updates,
+    }
+
+
+def preview_vector_optimization(
+    db: Session,
+    *,
+    knowledge_base_id: int,
+    document_id: int | None,
+    normalize_vectors: bool,
+    dedupe_mode: Literal["exact", "semantic", "both", "off"],
+    similarity_threshold: float,
+    max_scan: int,
+    sample_group_limit: int,
+) -> dict[str, Any]:
+    plan = _build_vector_optimization_plan(
+        db,
+        knowledge_base_id=knowledge_base_id,
+        document_id=document_id,
+        normalize_vectors=normalize_vectors,
+        dedupe_mode=dedupe_mode,
+        similarity_threshold=similarity_threshold,
+        max_scan=max_scan,
+        sample_group_limit=sample_group_limit,
+    )
+    return {
+        "knowledge_base_id": plan["knowledge_base_id"],
+        "document_id": plan["document_id"],
+        "normalize_vectors": plan["normalize_vectors"],
+        "dedupe_mode": plan["dedupe_mode"],
+        "similarity_threshold": plan["similarity_threshold"],
+        "scanned_chunks": plan["scanned_chunks"],
+        "truncated": plan["truncated"],
+        "estimated_total_chunks": plan["estimated_total_chunks"],
+        "estimated_duplicate_chunks": plan["estimated_duplicate_chunks"],
+        "estimated_delete_chunks": plan["estimated_delete_chunks"],
+        "estimated_keep_chunks": plan["estimated_keep_chunks"],
+        "estimated_normalized_chunks": plan["estimated_normalized_chunks"],
+        "sample_groups": plan["sample_groups"],
+        "warnings": plan["warnings"],
+    }
+
+
+def optimize_vectors(
+    db: Session,
+    *,
+    knowledge_base_id: int,
+    document_id: int | None,
+    normalize_vectors: bool,
+    dedupe_mode: Literal["exact", "semantic", "both", "off"],
+    similarity_threshold: float,
+    max_scan: int,
+    sample_group_limit: int,
+) -> dict[str, Any]:
+    plan = _build_vector_optimization_plan(
+        db,
+        knowledge_base_id=knowledge_base_id,
+        document_id=document_id,
+        normalize_vectors=normalize_vectors,
+        dedupe_mode=dedupe_mode,
+        similarity_threshold=similarity_threshold,
+        max_scan=max_scan,
+        sample_group_limit=sample_group_limit,
+    )
+
+    collection = get_chroma_client().get_collection(name=plan["collection_name"])
+
+    normalize_updates = list(plan.get("normalize_updates") or [])
+    delete_ids = [str(v) for v in list(plan.get("delete_ids") or [])]
+
+    if normalize_updates:
+        batch_size = 128
+        for start in range(0, len(normalize_updates), batch_size):
+            batch = normalize_updates[start:start + batch_size]
+            batch_ids = [row[0] for row in batch]
+            batch_embeddings = [row[1] for row in batch]
+            collection.update(ids=batch_ids, embeddings=batch_embeddings)
+
+    if delete_ids:
+        batch_size = 256
+        for start in range(0, len(delete_ids), batch_size):
+            batch_ids = delete_ids[start:start + batch_size]
+            collection.delete(ids=batch_ids)
+
+    before_chunks = int(plan.get("estimated_total_chunks", 0))
+    deleted_chunks = len(delete_ids)
+    after_chunks = max(0, before_chunks - deleted_chunks)
+
+    return {
+        "knowledge_base_id": plan["knowledge_base_id"],
+        "document_id": plan["document_id"],
+        "normalize_vectors": plan["normalize_vectors"],
+        "dedupe_mode": plan["dedupe_mode"],
+        "similarity_threshold": plan["similarity_threshold"],
+        "scanned_chunks": plan["scanned_chunks"],
+        "truncated": plan["truncated"],
+        "before_chunks": before_chunks,
+        "after_chunks": after_chunks,
+        "deleted_chunks": deleted_chunks,
+        "normalized_chunks": len(normalize_updates),
+        "kept_chunks": after_chunks,
+        "warnings": plan["warnings"],
+        "sample_groups": plan["sample_groups"],
+    }
+
+
 def get_chunk_similarity_by_query_text(
     db: Session,
     *,
@@ -857,21 +1320,30 @@ def get_chunk_similarity_by_query_text(
 
     collection = get_chroma_client().get_collection(name=kb.chroma_collection_name)
     target = collection.get(ids=[chunk_id], include=["documents", "metadatas", "embeddings"])
-    target_ids = list(target.get("ids") or [])
+    target_ids = _to_list_safe(target.get("ids"))
     if not target_ids:
         raise ValueError("文本块不存在")
 
-    target_embeddings = list(target.get("embeddings") or [])
-    if not target_embeddings or target_embeddings[0] is None:
+    target_embeddings = _to_list_safe(target.get("embeddings"))
+    # 安全地检查空列表，避免 numpy 数组的模糊布尔值
+    if len(target_embeddings) == 0:
         raise ValueError("文本块缺少向量数据")
-
-    target_embedding = list(target_embeddings[0])
+    
+    target_embedding_raw = target_embeddings[0]
+    if target_embedding_raw is None:
+        raise ValueError("文本块缺少向量数据")
+    
+    # 将 numpy 数组转换为列表
+    if isinstance(target_embedding_raw, np.ndarray):
+        target_embedding = target_embedding_raw.tolist()
+    else:
+        target_embedding = list(target_embedding_raw)
     query_embedding = _embed_query_text(text)
     score = _cosine_similarity(query_embedding, target_embedding)
     score = max(0.0, min(1.0, float(score)))
 
-    target_documents = list(target.get("documents") or [])
-    target_metadatas = list(target.get("metadatas") or [])
+    target_documents = _to_list_safe(target.get("documents"))
+    target_metadatas = _to_list_safe(target.get("metadatas"))
     metadata = target_metadatas[0] if target_metadatas and isinstance(target_metadatas[0], dict) else {}
     matched_doc_raw = metadata.get("document_id", metadata.get("doc_id"))
     try:
@@ -1211,6 +1683,86 @@ def list_documents(db: Session, kb_id: int) -> list[Document]:
             .order_by(Document.created_at.desc())
         ).all()
     )
+
+
+def update_document_text(
+    db: Session,
+    kb_id: int,
+    doc_id: int,
+    *,
+    text: str,
+    title: str | None = None,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
+) -> Document:
+    """手动更新文档文本并重建向量。"""
+    normalized = text.strip()
+    if not normalized:
+        raise ValueError("文本内容为空，无法更新")
+
+    kb = db.get(KnowledgeBase, kb_id)
+    if kb is None:
+        raise ValueError("知识库不存在")
+
+    doc = db.scalar(
+        select(Document).where(
+            Document.id == doc_id,
+            Document.knowledge_base_id == kb_id,
+        )
+    )
+    if doc is None:
+        raise ValueError("文档不存在")
+
+    original_path = Path(doc.file_path)
+    editable_stem = re.sub(r"[^\w.\-]", "_", original_path.stem) or f"doc_{doc.id}"
+    file_path = (_UPLOAD_DIR / str(kb_id) / f"{editable_stem}_edited.md").resolve()
+
+    try:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(normalized, encoding="utf-8")
+    except Exception as exc:
+        raise ValueError(f"文档写入失败: {exc}") from exc
+
+    doc.file_path = str(file_path)
+    doc.content_hash = _scoped_content_hash(normalized.encode("utf-8"), kb_id)
+    if title is not None and title.strip():
+        doc.title = title.strip()[:255]
+    doc.status = "processing"
+    db.add(doc)
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError("编辑后的内容与当前知识库中其他文档重复") from exc
+
+    db.refresh(doc)
+
+    try:
+        chunks = _split_text(
+            normalized,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        _delete_doc_vectors(kb.chroma_collection_name, doc.id)
+        _embed_and_store(
+            collection_name=kb.chroma_collection_name,
+            doc_id=doc.id,
+            filename=file_path.name,
+            file_path=str(file_path),
+            chunks=chunks,
+            document_type="text_edit",
+        )
+        doc.status = "indexed"
+    except Exception:
+        doc.status = "error"
+        logger.exception(f"文档编辑后重建向量失败: doc_id={doc.id}")
+    finally:
+        db.add(doc)
+        db.commit()
+        db.refresh(doc)
+
+    return doc
 
 
 def delete_document(db: Session, kb_id: int, doc_id: int) -> bool:
