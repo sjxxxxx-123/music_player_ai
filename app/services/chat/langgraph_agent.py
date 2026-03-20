@@ -437,6 +437,7 @@ def _build_composition_chat_answer(question: str, sources: list[SourceItem]) -> 
         style=preferences.get("style"),
         mood=preferences.get("mood"),
         section=preferences.get("section"),
+        input_progression=preferences.get("input_progression"),
     )
     return markdown, has_demo
 

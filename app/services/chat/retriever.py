@@ -11,6 +11,11 @@ import torch
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+try:
+    from chromadb.errors import InvalidDimensionException
+except Exception:  # pragma: no cover - chromadb 版本兼容兜底
+    InvalidDimensionException = Exception
+
 from app.core.chroma import get_chroma_client
 from app.core.config import BASE_DIR, settings
 from app.models.document import Document
@@ -204,6 +209,16 @@ def _is_conversation_source(metadata: dict[str, Any]) -> bool:
     return doc_type == "conversation"
 
 
+def _is_dimension_mismatch_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "embedding dimension" in text and "collection dimensionality" in text
+
+
+def _is_collection_not_found_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "does not exist" in text or "not found" in text or "unknown collection" in text
+
+
 def resolve_target_knowledge_bases(
     *,
     db: Session,
@@ -280,8 +295,39 @@ def retrieve_knowledge_sources(
     query_embedding = _embed_query(query)
     
     for kb in knowledge_bases:
-        collection = chroma.get_or_create_collection(name=kb.chroma_collection_name)
-        rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+        try:
+            collection = chroma.get_collection(name=kb.chroma_collection_name)
+        except Exception as exc:
+            if _is_collection_not_found_error(exc):
+                logger.warning(
+                    "跳过知识库检索（集合不存在）: kb_id=%s, collection=%s",
+                    kb.id,
+                    kb.chroma_collection_name,
+                )
+                continue
+            raise
+        try:
+            rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+        except InvalidDimensionException as exc:
+            logger.warning(
+                "跳过知识库检索（向量维度不匹配）: kb_id=%s, collection=%s, kb_model=%s, error=%s",
+                kb.id,
+                kb.chroma_collection_name,
+                getattr(kb, "embedding_model_name", None),
+                str(exc),
+            )
+            continue
+        except Exception as exc:
+            if _is_dimension_mismatch_error(exc):
+                logger.warning(
+                    "跳过知识库检索（向量维度不匹配）: kb_id=%s, collection=%s, kb_model=%s, error=%s",
+                    kb.id,
+                    kb.chroma_collection_name,
+                    getattr(kb, "embedding_model_name", None),
+                    str(exc),
+                )
+                continue
+            raise
 
         documents = rows.get("documents", [[]])[0]
         distances = rows.get("distances", [[]])[0]

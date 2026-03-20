@@ -1,0 +1,92 @@
+{
+  "files": {
+    "10制作一把爵士（拱形的）吉他.pdf": {
+      "hash": "22469f2d6e8f8a2fcbd50741d6761e4ad92ed331d11bc63eec1069b93488edb9",
+      "last_sync": "2026-03-20T02:33:15.391141+00:00"
+    },
+    "11制作一把爵士（拱形的）吉他.pdf": {
+      "hash": "5ced33d9cf1dea1a4651c44aa014adfc1e8515030946936cf04c938185138209",
+      "last_sync": "2026-03-20T02:33:15.546338+00:00"
+    },
+    "12如何制作声学吉他、模具和夹具.pdf": {
+      "hash": "cae0285f4fa8cb64ae4c5d3c85d376401b021e705a06ca60037e54577493b872",
+      "last_sync": "2026-03-20T02:40:57.381714+00:00"
+    },
+    "13吉他的工艺.pdf": {
+      "hash": "6ad984fadd576feaf2fe3b2034ff63b4c78811db2a4d0a623c1b1a536eb53bfc",
+      "last_sync": "2026-03-20T02:40:58.129700+00:00"
+    },
+    "14吉他的工程学—理论与实践.pdf": {
+      "hash": "bec12b97d54c516f56e0dc8481940bca2f5b70cf15ee1c35bbe9425eb88ceae3",
+      "last_sync": "2026-03-20T02:40:59.054554+00:00"
+    },
+    "17镶嵌 一个吉他制造者的画布.pdf": {
+      "hash": "8c24816e8d4057cd7d09e060b8a25ce1c65657ec2994ad717c175d419505bf7a",
+      "last_sync": "2026-03-20T02:40:59.802992+00:00"
+    },
+    "19品丝操作步骤（中文版）.pdf": {
+      "hash": "6d92c0e1dba2ae65a29cc26d624cc65832db0484cd46f3122969d5af5c2b92a4",
+      "last_sync": "2026-03-20T02:41:01.727102+00:00"
+    },
+    "20木吉他的维护与修理.pdf": {
+      "hash": "8cecd922b206bdaca73abbde8b05ac9bae968d3d61ae7288f4512c86b9e4abba",
+      "last_sync": "2026-03-20T02:41:34.806565+00:00"
+    },
+    "21吉他维修指南.pdf": {
+      "hash": "c8bfb2c187f949a731932dad8e6af5fef8fb2029953c72dceb3f0abc5d030a98",
+      "last_sync": "2026-03-20T02:46:51.016360+00:00"
+    },
+    "22吉他修理完全手册.pdf": {
+      "hash": "82810a2d7bdbac84f526c2e037a390be33dba35512a5f62199273846d7349fba",
+      "last_sync": "2026-03-20T02:46:51.637065+00:00"
+    },
+    "24吉他的物理声学和心理学.pdf": {
+      "hash": "a52dfd12f7ead241b58297430e30fe1020d349f8868d22bcf60942ea54a92b70",
+      "last_sync": "2026-03-20T02:46:52.537046+00:00"
+    },
+    "25世界手工吉他介绍.pdf": {
+      "hash": "8bd74d674a469de1edd3872073c7fd40f0b92d0d7d1a267cd4e0648a08549877",
+      "last_sync": "2026-03-20T02:46:53.317650+00:00"
+    },
+    "26电吉他手工制作教程.pdf": {
+      "hash": "825433bea698f0683ec0d25bd3ba9987b391ad66bbd1e4a69d1a5d880616d55d",
+      "last_sync": "2026-03-20T02:46:53.866824+00:00"
+    },
+    "28吉他效果器的原理与维修.pdf": {
+      "hash": "e083929ecff26850d7cfcb217b1c648d938a8b89e8cf3a67dd74d31d16e077a8",
+      "last_sync": "2026-03-20T02:49:40.122226+00:00"
+    },
+    "29吉他DIY的圣经-吉他&贝斯古典杂志.pdf": {
+      "hash": "e3f7f336b56a1aacb0fcdd1b72266444d9206e0bbf5c543e80ed7d092032fcce",
+      "last_sync": "2026-03-20T02:51:22.175479+00:00"
+    },
+    "docs/artist_style_guide.md": {
+      "hash": "aa2db6cc8d8a92e6da472adeaf0cf6da7c3e5b6dd09c99b150f081e06f42463d",
+      "last_sync": "2026-03-20T02:51:27.168087+00:00"
+    },
+    "docs/playlist_scene_rules.md": {
+      "hash": "47c3bd1120705135e3f82ed0af9791e1b4a14208cf974a747a1e4d652c7d9fa5",
+      "last_sync": "2026-03-20T02:51:27.169246+00:00"
+    },
+    "docs/recommendation_strategy.md": {
+      "hash": "dfcb21d4dd5dc9c173cb9362e1e644b48069c2b5bd309ce5a8f08156cbd1e08a",
+      "last_sync": "2026-03-20T02:51:27.170277+00:00"
+    },
+    "tabular/recommendation_cases.csv": {
+      "hash": "1c8f28adfb92e043103182d2d46e4e9cd0ac8b86f3781ce56adafbca6df1de00",
+      "last_sync": "2026-03-20T02:51:27.171359+00:00"
+    },
+    "tabular/song_profile_catalog.csv": {
+      "hash": "476db7da9607efdc375cca3b8a5ac07cf1010bff26131a82364bb3bf2123d379",
+      "last_sync": "2026-03-20T02:51:27.172456+00:00"
+    },
+    ".sync_state.json": {
+      "hash": "47c4531e186f20357227a87d3ac74f269262628c5bfb0f58652a49c9ee992e97",
+      "last_sync": "2026-03-20T03:56:48.763778+00:00"
+    },
+    "471613885-乐理基础知识-pdf.pdf": {
+      "hash": "aa9ee16011b8d41605ab738e7fa89b8f5ddabff085539696559210c515e03834",
+      "last_sync": "2026-03-20T03:28:48.702823+00:00"
+    }
+  }
+}
