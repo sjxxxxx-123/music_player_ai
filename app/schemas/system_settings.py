@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -78,5 +80,43 @@ class SystemSettingsPatch(BaseModel):
     upload_max_file_size_mb: int | None = Field(default=None, ge=1)
     chroma_persist_path: str | None = None
     request_timeout: RequestTimeoutSettingsPatch | None = None
+
+    model_config = ConfigDict(protected_namespaces=())
+
+
+class DirectoryBrowseItem(BaseModel):
+    name: str
+    path: str
+    is_dir: bool
+    is_model_candidate: bool = False
+
+    model_config = ConfigDict(protected_namespaces=())
+
+
+class DirectoryBrowseResponse(BaseModel):
+    current_path: str
+    parent_path: str | None = None
+    items: list[DirectoryBrowseItem]
+
+    model_config = ConfigDict(protected_namespaces=())
+
+
+class PathValidationRequest(BaseModel):
+    path: str = Field(min_length=1)
+    kind: Literal["model", "vector"] = "model"
+
+    model_config = ConfigDict(protected_namespaces=())
+
+
+class PathValidationResponse(BaseModel):
+    path: str
+    resolved_path: str
+    kind: Literal["model", "vector"]
+    exists: bool
+    is_dir: bool
+    writable: bool | None = None
+    valid: bool
+    message: str
+    is_model_candidate: bool | None = None
 
     model_config = ConfigDict(protected_namespaces=())

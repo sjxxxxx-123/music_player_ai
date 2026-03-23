@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -55,27 +56,178 @@ def _resolve_path(raw_path: str) -> Path:
     return p
 
 
+def _is_model_candidate_dir(path: Path) -> bool:
+    if not path.exists() or not path.is_dir():
+        return False
+
+    # 直接模型目录（含 config.json）
+    if (path / "config.json").exists():
+        return True
+
+    # HuggingFace 缓存结构（models--xxx/snapshots/<hash>/config.json）
+    snapshots_dir = path / "snapshots"
+    if snapshots_dir.exists() and snapshots_dir.is_dir():
+        for child in snapshots_dir.iterdir():
+            if child.is_dir() and (child / "config.json").exists():
+                return True
+
+    return False
+
+
+def _is_writable_directory(path: Path) -> bool:
+    try:
+        with NamedTemporaryFile("w", dir=str(path), delete=True):
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def browse_server_directories(path: str | None, kind: str = "model") -> dict[str, Any]:
+    if kind not in {"model", "vector"}:
+        raise ValueError("kind 必须是 model 或 vector")
+
+    if path:
+        current = _resolve_path(path)
+    elif kind == "model":
+        current = _resolve_path(settings.models.model_root_path)
+    else:
+        current = _resolve_path(settings.vector_db.chroma_persist_path)
+
+    if not current.exists():
+        raise ValueError(f"目录不存在: {current}")
+    if not current.is_dir():
+        raise ValueError(f"路径不是目录: {current}")
+
+    items: list[dict[str, Any]] = []
+    for child in sorted(current.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir():
+            continue
+        items.append(
+            {
+                "name": child.name,
+                "path": str(child.resolve()),
+                "is_dir": True,
+                "is_model_candidate": _is_model_candidate_dir(child) if kind == "model" else False,
+            }
+        )
+
+    parent_path = str(current.parent.resolve()) if current.parent != current else None
+    return {
+        "current_path": str(current.resolve()),
+        "parent_path": parent_path,
+        "items": items,
+    }
+
+
+def validate_server_path(path: str, kind: str = "model") -> dict[str, Any]:
+    if kind not in {"model", "vector"}:
+        raise ValueError("kind 必须是 model 或 vector")
+
+    resolved = _resolve_path(path)
+    exists = resolved.exists()
+    is_dir = resolved.is_dir() if exists else False
+
+    if kind == "model":
+        model_candidate = _is_model_candidate_dir(resolved) if is_dir else False
+        valid = exists and is_dir
+        if not exists:
+            message = "模型目录不存在"
+        elif not is_dir:
+            message = "模型路径不是目录"
+        elif not model_candidate:
+            message = "目录存在，但未检测到模型标识文件（可继续保存，由运行时加载再校验）"
+        else:
+            message = "模型目录校验通过"
+
+        return {
+            "path": path,
+            "resolved_path": str(resolved),
+            "kind": kind,
+            "exists": exists,
+            "is_dir": is_dir,
+            "writable": None,
+            "valid": valid,
+            "message": message,
+            "is_model_candidate": model_candidate,
+        }
+
+    writable = False
+    if exists and is_dir:
+        writable = _is_writable_directory(resolved)
+        valid = writable
+        message = "向量目录可写" if writable else "向量目录存在但不可写"
+    elif exists and not is_dir:
+        valid = False
+        message = "向量路径不是目录"
+    else:
+        parent = resolved.parent
+        writable = parent.exists() and parent.is_dir() and _is_writable_directory(parent)
+        valid = writable
+        message = "目录不存在，但父目录可写（可在运行时自动创建）" if writable else "目录不存在且父目录不可写"
+
+    return {
+        "path": path,
+        "resolved_path": str(resolved),
+        "kind": kind,
+        "exists": exists,
+        "is_dir": is_dir,
+        "writable": writable,
+        "valid": valid,
+        "message": message,
+        "is_model_candidate": None,
+    }
+
+
+def _resolve_model_for_validation(path: Path) -> Path:
+    """若路径是 HuggingFace 缓存结构，自动解析到最新快照；否则返回原路径。"""
+    if not path.name.startswith("models--"):
+        return path
+    
+    snapshots_dir = path / "snapshots"
+    if not snapshots_dir.exists() or not snapshots_dir.is_dir():
+        return path  # 无快照目录，返回原路径让后续加载时报错
+    
+    candidates = [p for p in snapshots_dir.iterdir() if p.is_dir()]
+    if not candidates:
+        return path
+    
+    # 选最新改动时间的快照
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
 def _validate_local_model(name: str, path: str, declared_dimension: int | None) -> None:
-    """校验本地模型路径存在，并在声明了维度时验证实际维度是否匹配。"""
+    """校验本地模型路径存在，若声明了维度则验证维度是否匹配。
+    
+    支持两种路径：
+    1. 直接模型快照目录（如 /path/to/bge-base-zh-v1.5/snapshots/<hash>）
+    2. HuggingFace 缓存父目录（如 models--BAAI--bge-base-zh-v1.5），会自动找最新快照
+    """
     resolved = _resolve_path(path)
     if not resolved.exists() or not resolved.is_dir():
         raise ValueError(
             f"模型路径不存在或不是目录: {resolved}\n"
             "请确认路径正确，或先将模型文件放到该目录下再添加。"
         )
-
+    
     if declared_dimension is None:
-        return  # 未声明维度时只校验路径，不加载模型
-
+        logger.info(f"[validate] 未声明维度，保存模型配置: {name} -> {resolved}")
+        return
+    
+    # 若是 HF 缓存结构，自动解析到快照目录
+    model_load_path = _resolve_model_for_validation(resolved)
+    
     try:
         import torch
         from sentence_transformers import SentenceTransformer
-
+        
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"[validate] 加载本地模型以验证维度: {resolved}")
-        model = SentenceTransformer(model_name_or_path=str(resolved), device=device)
+        logger.info(f"[validate] 加载模型验证维度: {name}, 加载路径={model_load_path}")
+        model = SentenceTransformer(model_name_or_path=str(model_load_path), device=device)
         test_vec = model.encode(["test"], normalize_embeddings=True, convert_to_numpy=True)
         actual_dim = test_vec.shape[1]
+        
         if actual_dim != declared_dimension:
             raise ValueError(
                 f"填写的维度 {declared_dimension} 与模型实际维度 {actual_dim} 不符，"
