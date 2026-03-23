@@ -1,18 +1,24 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import require_roles
 from app.core.config import reload_settings_inplace
 from app.models.user import UserRole
 from app.schemas.system_settings import (
+    DirectoryBrowseResponse,
     EmbeddingDefaultUpdate,
     EmbeddingModelItem,
     EmbeddingModelPatch,
+    PathValidationRequest,
+    PathValidationResponse,
     SystemSettingsPatch,
     SystemSettingsRead,
 )
 from app.services.system_config_service import (
+    browse_server_directories,
     create_embedding_model,
     delete_embedding_model,
     discover_local_embedding_models,
@@ -21,6 +27,7 @@ from app.services.system_config_service import (
     set_default_embedding_model,
     update_embedding_model,
     update_system_settings,
+    validate_server_path,
 )
 
 
@@ -36,6 +43,31 @@ def get_embedding_models(_: object = Depends(admin_required)) -> list[EmbeddingM
 @router.get("/embedding-models/discover")
 def discover_embedding_models(_: object = Depends(admin_required)) -> dict[str, list[dict[str, object]]]:
     return {"items": discover_local_embedding_models()}
+
+
+@router.get("/directories/browse", response_model=DirectoryBrowseResponse)
+def browse_directories(
+    path: str | None = Query(default=None, description="待浏览目录；不传时使用系统默认目录"),
+    kind: Literal["model", "vector"] = Query(default="model", description="目录用途：model 或 vector"),
+    _: object = Depends(admin_required),
+) -> DirectoryBrowseResponse:
+    try:
+        payload = browse_server_directories(path=path, kind=kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return DirectoryBrowseResponse.model_validate(payload)
+
+
+@router.post("/paths/validate", response_model=PathValidationResponse)
+def validate_path(
+    payload: PathValidationRequest,
+    _: object = Depends(admin_required),
+) -> PathValidationResponse:
+    try:
+        result = validate_server_path(path=payload.path, kind=payload.kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return PathValidationResponse.model_validate(result)
 
 
 @router.post("/embedding-models", response_model=list[EmbeddingModelItem], status_code=status.HTTP_201_CREATED)
