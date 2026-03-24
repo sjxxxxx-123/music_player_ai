@@ -800,7 +800,7 @@ def creator_list_documents(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该知识库")
 
     docs = list_documents(db, knowledge_base_id)
@@ -864,7 +864,7 @@ def creator_delete_document(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     success = delete_document(db, knowledge_base_id, document_id)

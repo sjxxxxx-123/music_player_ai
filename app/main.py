@@ -34,7 +34,7 @@ def on_startup() -> None:
         from app.services.document_service import _get_embedding_model
         
         # 初始化并记录 Embedding 模型信息
-        model, model_type = _get_embedding_model()
+        model, model_type, _ = _get_embedding_model()
         _embedding_model_backend = getattr(model, '_backend', None)
         if _embedding_model_backend is None:
             # 尝试从全局状态获取

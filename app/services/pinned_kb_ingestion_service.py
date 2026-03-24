@@ -564,22 +564,32 @@ def build_chunks(
 _QWEN_EMBEDDING_MAX_CHARS = 2000
 
 
-def _prepare_texts_for_embedding(texts: list[str], *, model_type: str) -> list[str]:
+def _prepare_texts_for_embedding(
+    texts: list[str],
+    *,
+    model_type: str,
+    model_backend: str | None = None,
+) -> list[str]:
     prepared: list[str] = []
+    is_qwen_backend = (model_backend or "").lower() in {"qwen", "dashscope"}
     for text in texts:
         normalized = str(text or "").strip()
         if not normalized:
             normalized = "空文本"
-        if model_type == "qwen" and len(normalized) > _QWEN_EMBEDDING_MAX_CHARS:
+        if is_qwen_backend and len(normalized) > _QWEN_EMBEDDING_MAX_CHARS:
             normalized = normalized[:_QWEN_EMBEDDING_MAX_CHARS]
         prepared.append(normalized)
     return prepared
 
 
 def _embed_texts(texts: list[str]) -> list[list[float]]:
-    model, model_type = _get_embedding_model()
-    embedding_texts = _prepare_texts_for_embedding(texts, model_type=model_type)
-    if model_type == "local_bge":
+    model, model_type, model_backend = _get_embedding_model()
+    embedding_texts = _prepare_texts_for_embedding(
+        texts,
+        model_type=model_type,
+        model_backend=model_backend,
+    )
+    if hasattr(model, "encode"):
         vectors = model.encode(
             embedding_texts,
             normalize_embeddings=True,
@@ -588,9 +598,9 @@ def _embed_texts(texts: list[str]) -> list[list[float]]:
             convert_to_numpy=True,
         )
         return vectors.tolist()
-    if model_type == "qwen":
+    if hasattr(model, "embed_documents"):
         return model.embed_documents(embedding_texts)
-    raise RuntimeError(f"不支持的 embedding 模型类型: {model_type}")
+    raise RuntimeError(f"不支持的 embedding 模型能力: {model_type} ({model_backend})")
 
 
 def _init_keyword_tables(conn: sqlite3.Connection) -> None:
