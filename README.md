@@ -1,143 +1,81 @@
-# AI Knowledge Base Platform (Skeleton)
+# 🎵 AI 智能音乐与知识库平台 (AI Music & Knowledge Base Platform)
 
-This repository contains a layered FastAPI project skeleton for an AI knowledge base platform.
+这是一个专门为**音乐创作、分析和知识检索**打造的 AI 智能知识库与对话平台。本项目将传统的大语言模型（LLM）能力、检索增强生成（RAG）、Agent 代理工作流，以及针对音乐领域的专业处理深度结合在一起。
 
-## Tech Stack
+## 🏗️ 核心特性
 
-- FastAPI
-- SQLAlchemy
-- Pydantic
-- ChromaDB
+- 🤖 **统一对话引擎 (Unified Chat with LangGraph Agent)**
+  - 通过 LangGraph 状态机自动识别用户意图（知识查询、通用对话、数据表格分析、音乐工具调用等）。
+  - 提供兼容 OpenAI 格式的流式接口 `/chat/completions`，不仅可以自然对话，还会在检索不到答案时提供兜底策略。
+- 🎸 **智能音乐与作曲辅助**
+  - 内置针对流行、摇滚、R&B、K-Pop 等**经典和弦走向 (Progression) 的推荐系统**。
+  - 支持**音乐文件上传解析** (`.mid`, `.musicxml` 等文件)，提取乐谱要素（调式、速度、和弦）。
+  - 智能 Agent 可根据问询意图调用相关服务为用户提供定制化的音乐创作指导或信息检索。
+- 📚 **高级知识库管理 (RAG)**
+  - 支持多格式文档上传 (`pdf`, `docx`, `excel` 以及音乐类 `.mid`, `.xml`)。
+  - 支持知识库资源的切分（Chunking）、向量化（Embedding）及 Chroma 存储管理，提供严密的权限区分和部门隔离 (RBAC)。
+- 📊 **Pandas 安全沙盒**
+  - 在安全的沙盒环境中运行生成的 Python Pandas 代码，处理并图表化表格数据的查询，专用于结构化数据集问答。
 
-## Project Structure
+## 🛠️ 技术栈
+
+- **后端开发**: `FastAPI`, `Pydantic`, `SQLAlchemy`
+- **大模型 & Agent核心**: `LangChain`, `LangGraph`, `DashScope` (阿里千问)
+- **数据库 & 向量存储**: SQLite/MySQL, `ChromaDB`
+- **音乐专业处理**: `music21`
+- **文档与数据处理**: `pypdf`, `python-docx`, `openpyxl`, `pandas`
+
+## 📂 项目结构
 
 ```text
 app/
-  api/
-    routes/
-  core/
-  models/
-  schemas/
-  services/
-config/
+  api/        # FastAPI 路由层
+  core/       # 核心配置、数据库连接、Chroma 等全局单例
+  models/     # SQLAlchemy 数据库模型
+  schemas/    # Pydantic 校验模型 (DTO)
+  services/   # 业务逻辑层 (LangGraph Agent, 作曲分析, RAG 检索等)
+config/       # YAML 配置文件
+data/         # 本地数据库文件 (SQLite, ChromaDB)
+docs/         # 项目文档
+scripts/      # 辅助脚本
 ```
 
-## Quick Start
+## 🚀 快速开始
 
-1. Create and activate a Python virtual environment.
-2. Install dependencies:
+1. **环境准备与依赖安装** (推荐使用 Python 3.12/3.13)
    ```bash
+   python -m venv .venv
+   source .venv/bin/activate  # Windows: .venv\Scripts\activate
    pip install -r requirements.txt
    ```
-3. Set environment variables:
+
+2. **环境变量配置**
    ```bash
-   copy .env.example .env
+   cp .env.example .env
    ```
-4. Run the service:
+   必须配置项:
+   - `JWT_SECRET_KEY`: 用于鉴权的密钥
+   - `QWEN_API_KEY`: 阿里大模型 API Key（用于模型调用）
+   - *(可选)* `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_PASSWORD` 用于初始化管理员账号。
+
+3. **启动服务**
    ```bash
    uvicorn app.main:app --reload
    ```
 
-## Notes
+## 🔗 核心 API 端点概览
 
-- `JWT_SECRET_KEY` must be set in environment variables before startup.
-- Database default is SQLite (`./app.db`).
-- ChromaDB persistence path is configured in `config/config.yaml`.
-- Optional bootstrap admin can be created on startup by setting:
-   - `BOOTSTRAP_ADMIN_USERNAME`
-   - `BOOTSTRAP_ADMIN_PASSWORD`
-   - `BOOTSTRAP_ADMIN_EMAIL`
+### 统一对话与 RAG
+- **Chat**: `POST /api/v1/chat/completions` - OpenAI 兼容的聊天接口，流式返回 (SSE)。
+  - 支持 `conversation_id`, `knowledge_base_id` 等扩展字段用于触发 Agent 检索。
+- **Qwen Proxy**: `POST /v1/chat/completions` - 直接透明代理至阿里云千问。
 
-## Chat Endpoint
+### 音乐创作分析
+- **Demo 分析**: `POST /api/v1/chat/conversations/{id}/composition-demo` - 音乐 Demo 文件分析（支持各种音频与格式）。
+- **和弦模板探索**: `GET /api/v1/chat/composition/popular-progressions` - 获取流行和弦模板。
 
-- Path: `POST /api/v1/chat/completions`
-- Auth: Bearer JWT (same token from `/api/v1/auth/login`)
-- Format: OpenAI-compatible `chat.completions`
-- Streaming: set `stream=true`, returns SSE (`text/event-stream`)
+### 资源管理
+- **知识库**: `POST /api/v1/knowledge-bases` - 创建及管理私有知识库。
+- **对话专属知识库文件上传**: `POST /api/v1/chat/conversations/{id}/knowledge-base/documents`
 
-Request extension fields:
-
-- `conversation_id`: multi-turn memory key (in-memory by default)
-- `knowledge_base_id`: enables knowledge retrieval route
-- `dataset_ref`: enables pandas analyzer route, file resolved under `pandas_analyzer.dataset_root_path`
-- `top_k` / `score_threshold`: retrieval tuning for knowledge route
-- `enable_conversation_kb`: user-controlled switch; when `true`, auto-create a dedicated KB per conversation, include it in retrieval, and ingest each turn into it
-
-Conversation KB file upload endpoint:
-
-- Path: `POST /api/v1/chat/conversations/{conversation_id}/knowledge-base/documents`
-- Auth: Bearer JWT
-- Supported file types: `pdf`, `doc`, `docx`, `csv`, `xlsx`, `txt`, `md`, `mid`, `midi`, `musicxml`, `mxl`, `xml`, `abc`
-
-## AI 作曲能力
-
-- Demo 分析接口: `POST /api/v1/chat/conversations/{conversation_id}/composition-demo`
-   - 表单字段:
-      - `file`: demo 文件（`mid/midi/musicxml/mxl/xml/abc/wav/mp3/m4a/webm/ogg/flac`）
-      - `ingest_to_kb`: 可选，默认 `true`，会把 demo 分析文本入会话知识库
-   - 返回: 调性、拍号、速度、主和弦、Roman Numeral、音程特征、推荐和弦模板
-   - 音频分析策略: 远程音频模型优先；若账号无权限/网关异常，会自动切换本地兜底分析并继续返回结果
-- 热门和弦模板接口: `GET /api/v1/chat/composition/popular-progressions`
-   - 可选 query: `style`, `mood`, `section`, `limit`
-- 聊天直连作曲输出: `POST /api/v1/chat/completions`
-   - 当问题命中“作曲/和弦/编曲/副歌/Bass/鼓型”等关键词时，聊天会直接返回:
-      - 和弦进行方案
-      - 段落结构建议
-      - 配器建议
-      - Bass 走向建议
-      - 鼓型建议
-   - 若会话知识库中有 demo 分析内容，会优先融合 demo 信号做推荐
-
-## 前端改造建议
-
-建议在 AI 创作台的“AI 作曲”页拆成三个区块：
-
-1) Demo 上传与解析
-- 上传后调用 `POST /api/v1/chat/conversations/{conversation_id}/composition-demo`
-- 将 `analysis_markdown` 渲染在“Demo 分析”面板
-- 将 `suggested_progressions` 渲染为可点击卡片（点击可插入聊天输入框）
-- 若上传音频（如 mp3），后端会走音频分析模型并把分析文本入会话知识库
-
-2) 和弦模板探索
-- 新增筛选器：`style`、`mood`、`section`
-- 调用 `GET /api/v1/chat/composition/popular-progressions` 获取模板列表
-- 每张卡片展示：进行、Roman Numeral、速度区间、编曲提示
-
-3) 聊天作曲助手
-- 统一调用 `POST /api/v1/chat/completions`
-- 建议默认打开 `enable_conversation_kb=true`，确保 demo 分析能被后续聊天引用
-- 推荐输入按钮：
-   - “给我 3 个副歌和弦方案（偏流行）”
-   - “基于刚才 demo，给一版主歌到副歌结构和配器”
-   - “给这套和弦的 Bass 走向和鼓型建议”
-
-前端状态管理建议：
-- 每个创作会话固定 `conversation_id`
-- 本地缓存最近一次 `composition-demo` 返回，切换标签页后可快速恢复
-- 聊天消息中若包含 `## 推荐和弦方案` 标题，可自动提取生成“应用到编曲器”按钮
-
-## Qwen Proxy Endpoint
-
-- Path: `POST /v1/chat/completions`
-- Provider: Alibaba DashScope OpenAI-compatible API
-- Default model: `qwen-3.5-plus`
-- Streaming: pass `"stream": true`, returns SSE chunks
-- Tool-call ready: pass `tools` array and it will be forwarded to model API
-- Authenticated mode: pass `Authorization: Bearer <token>` to route through conversation service and persist history/optional conversation KB ingestion
-
-Environment variables (in `.env`):
-
-- `QWEN_API_KEY` (required)
-- `QWEN_BASE_URL` (default: `https://dashscope.aliyuncs.com/compatible-mode/v1`)
-- `QWEN_MODEL` (default: `qwen-3.5-plus`)
-
-## API Docs
-
-- API reference markdown file: `docs/API_REFERENCE.md`
-- Vector job quickstart guide: `docs/VECTOR_JOB_QUICKSTART.md`
-- Generate or refresh docs:
-   ```bash
-   d:/桌面/code/music_player_ai_python/.venv/Scripts/python.exe scripts/generate_api_docs.py
-   ```
-- CI guard: `.github/workflows/api-docs-sync-check.yml`
-   - If API changes but `docs/API_REFERENCE.md` is not updated, the workflow fails.
+> **更多详细接口定义**，可通过运行项目后访问 `http://127.0.0.1:8000/docs` 查看 Swagger UI，或参考 `docs/API_REFERENCE.md`。
