@@ -19,6 +19,31 @@ class RoleRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class RoleListItemRead(BaseModel):
+    id: int
+    name: str
+    description: str | None
+    is_system: bool
+    created_at: datetime
+    permission_codes: list[str]
+    assigned_user_count: int
+
+
+class UserRoleRevokeResultRead(BaseModel):
+    user_id: int
+    revoked_role_id: int
+    revoked_role_name: str
+    primary_role: str
+    remaining_role_ids: list[int]
+
+
+class RoleDeleteResultRead(BaseModel):
+    deleted_role_id: int
+    deleted_role_name: str
+    removed_assignment_count: int
+    removed_permission_binding_count: int
+
+
 class PermissionOptionRead(BaseModel):
     id: int
     code: str
