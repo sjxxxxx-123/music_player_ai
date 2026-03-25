@@ -207,13 +207,13 @@ def _get_embedding_model():
     
     # 快速检查（无锁）
     if _embedding_model is not None:
-        return _embedding_model, _embedding_model_type
+        return _embedding_model, _embedding_model_type, _embedding_model_backend
     
     # 获取锁进行初始化
     with _model_lock:
         # 双重检查锁
         if _embedding_model is not None:
-            return _embedding_model, _embedding_model_type
+            return _embedding_model, _embedding_model_type, _embedding_model_backend
         
         logger.info("=" * 80)
         logger.info("开始初始化 Embedding 模型（线程安全）...")
@@ -227,7 +227,7 @@ def _get_embedding_model():
                 if _try_load_local_model(candidate.name, candidate.path):
                     logger.info(f"✅ 初始化成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
                     logger.info("=" * 80)
-                    return _embedding_model, _embedding_model_type
+                    return _embedding_model, _embedding_model_type, _embedding_model_backend
                 logger.warning(f"❌ 本地模型加载失败，继续尝试下一个候选...")
                 continue
             
@@ -235,7 +235,7 @@ def _get_embedding_model():
                 if _try_load_dashscope_model(candidate.name, candidate.remote_model):
                     logger.info(f"✅ 初始化成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
                     logger.info("=" * 80)
-                    return _embedding_model, _embedding_model_type
+                    return _embedding_model, _embedding_model_type, _embedding_model_backend
                 logger.warning(f"❌ DashScope 模型加载失败，继续尝试下一个候选...")
                 continue
             
@@ -246,7 +246,7 @@ def _get_embedding_model():
         if _try_load_dashscope_model("qwen-text-embedding-v2", "text-embedding-v2"):
             logger.info(f"✅ 兜底成功，当前使用模型: {_embedding_model_type} ({_embedding_model_backend})")
             logger.info("=" * 80)
-            return _embedding_model, _embedding_model_type
+            return _embedding_model, _embedding_model_type, _embedding_model_backend
 
         logger.error("=" * 80)
         logger.error("❌ 致命错误：无法加载任何 Embedding 模型")
@@ -567,7 +567,7 @@ def _embed_and_store(
 
     try:
         # 获取 Embedding 模型
-        model, model_type = _get_embedding_model()
+        model, model_type, _ = _get_embedding_model()
         logger.info(f"使用模型类型: {model_type}")
 
         # 根据模型能力生成 embeddings
@@ -840,7 +840,7 @@ def get_chunk_similarity(
 
 
 def _embed_query_text(query_text: str) -> list[float]:
-    model, _ = _get_embedding_model()
+    model, _, _ = _get_embedding_model()
 
     if hasattr(model, "encode"):
         vector = model.encode(

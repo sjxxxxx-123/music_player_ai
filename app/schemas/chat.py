@@ -45,7 +45,7 @@ class RetrievalFilter(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
-    model: str = "gpt-4o-mini"
+    model: str | None = None
     messages: list[ChatMessage] = Field(min_length=1)
     stream: bool = False
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
@@ -89,6 +89,10 @@ class ChatCompletionRequest(BaseModel):
     enable_conversation_kb: bool = Field(
         default=False,
         description="是否启用会话独立知识库（开启后本轮对话会写入该会话专属知识库并参与检索）",
+    )
+    enable_pinned_kb: bool = Field(
+        default=False,
+        description="是否启用置顶知识库（开启后会检索/data/pinned_sources下的文件）",
     )
     tools: list[dict[str, Any]] | None = Field(
         default=None,

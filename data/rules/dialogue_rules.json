@@ -1,16 +1,6 @@
 {
   "rules": [
     {
-      "id": "help-mask",
-      "keywords": [
-        "掩码测试"
-      ],
-      "response": "这是违规词输出示例",
-      "priority": 20,
-      "enabled": false,
-      "match": "any"
-    },
-    {
       "id": "system-help",
       "keywords": [
         "系统帮助",
@@ -56,42 +46,6 @@
       "match": "any"
     },
     {
-      "id": "conversation-manage-guide",
-      "keywords": [
-        "清空会话",
-        "回滚会话",
-        "上下文轮数"
-      ],
-      "response": "会话管理接口：\n- 清空上下文：POST /api/v1/chat/conversations/{conversation_id}/clear\n- 回滚到某轮：POST /api/v1/chat/conversations/{conversation_id}/rollback\n- 调整上下文参数：POST /api/v1/chat/conversations/{conversation_id}/settings\n\n建议：当回答开始跑偏时，先 rollback 再继续提问。",
-      "priority": 90,
-      "enabled": true,
-      "match": "any"
-    },
-    {
-      "id": "asr-guide",
-      "keywords": [
-        "语音转文字",
-        "ASR",
-        "转写"
-      ],
-      "response": "语音转写接口：POST /api/v1/chat/asr/transcribe。\n请求方式：multipart/form-data，字段 file（必填）、language（可选，zh/en）。\n建议：音频越清晰、语速越稳定，转写质量越高。",
-      "priority": 85,
-      "enabled": true,
-      "match": "any"
-    },
-    {
-      "id": "citation-preview-guide",
-      "keywords": [
-        "引用预览",
-        "查看来源",
-        "文档预览"
-      ],
-      "response": "引用预览接口：GET /api/v1/knowledge-bases/documents/{document_id}/preview。\n若返回 404，请依次检查：\n1. document_id 是否存在；\n2. 文档是否完成入库；\n3. 当前账号是否有该知识库访问权限。",
-      "priority": 80,
-      "enabled": true,
-      "match": "any"
-    },
-    {
       "id": "music-recommend-guide",
       "keywords": [
         "推荐歌曲",
@@ -114,6 +68,18 @@
       ],
       "response": "歌曲对比建议按 4 个维度：\n- 主题与叙事（表达什么）\n- 旋律与和声（好听点在哪）\n- 编曲与节奏（乐器、律动、层次）\n- 演唱与情绪（声音质感、情绪推进）\n\n你可以直接说：请对比《A》和《B》，并给出“更适合通勤/学习/演出”的使用建议。",
       "priority": 91,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "conversation-manage-guide",
+      "keywords": [
+        "清空会话",
+        "回滚会话",
+        "上下文轮数"
+      ],
+      "response": "会话管理接口：\n- 清空上下文：POST /api/v1/chat/conversations/{conversation_id}/clear\n- 回滚到某轮：POST /api/v1/chat/conversations/{conversation_id}/rollback\n- 调整上下文参数：POST /api/v1/chat/conversations/{conversation_id}/settings\n\n建议：当回答开始跑偏时，先 rollback 再继续提问。",
+      "priority": 90,
       "enabled": true,
       "match": "any"
     },
@@ -142,6 +108,40 @@
       "response": "可以，我支持按目标生成训练计划。\n请告诉我：\n- 目标（音准/节奏/气息/情感表达/编曲）\n- 每天可投入时长（如 20 分钟）\n- 计划周期（如 7 天或 30 天）\n\n示例：请给我一个 14 天流行演唱训练计划，每天 25 分钟，重点提升音准和节奏稳定性。",
       "priority": 88,
       "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "asr-guide",
+      "keywords": [
+        "语音转文字",
+        "ASR",
+        "转写"
+      ],
+      "response": "语音转写接口：POST /api/v1/chat/asr/transcribe。\n请求方式：multipart/form-data，字段 file（必填）、language（可选，zh/en）。\n建议：音频越清晰、语速越稳定，转写质量越高。",
+      "priority": 85,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "citation-preview-guide",
+      "keywords": [
+        "引用预览",
+        "查看来源",
+        "文档预览"
+      ],
+      "response": "引用预览接口：GET /api/v1/knowledge-bases/documents/{document_id}/preview。\n若返回 404，请依次检查：\n1. document_id 是否存在；\n2. 文档是否完成入库；\n3. 当前账号是否有该知识库访问权限。",
+      "priority": 80,
+      "enabled": true,
+      "match": "any"
+    },
+    {
+      "id": "help-mask",
+      "keywords": [
+        "掩码测试"
+      ],
+      "response": "这是违规词输出示例",
+      "priority": 20,
+      "enabled": false,
       "match": "any"
     }
   ]

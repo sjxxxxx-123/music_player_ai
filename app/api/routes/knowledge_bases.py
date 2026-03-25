@@ -28,6 +28,7 @@ from app.schemas.knowledge_base import (
     KnowledgeBaseListQuery,
     KnowledgeBaseRead,
     PinnedKBSyncResponse,
+    PinnedSourcesSyncResponse,
     SourcesYamlUpdateRequest,
     SourcesYamlUpdateResponse,
     KnowledgeBaseUpdate,
@@ -61,6 +62,7 @@ from app.services.knowledge_base_service import (
 )
 from app.services.permission_service import can_edit_kb
 from app.services.pinned_kb_ingestion_service import sync_pinned_kb_from_sources
+from app.services.pinned_sources_service import sync_pinned_sources_to_kb
 
 
 router = APIRouter(prefix="/knowledge-bases", tags=["knowledge-bases"])
@@ -225,6 +227,23 @@ def sync_pinned_kb(
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"同步失败: {exc}") from exc
     return PinnedKBSyncResponse.model_validate(payload)
+
+
+@router.post("/pinned/sync-sources", response_model=PinnedSourcesSyncResponse)
+def sync_pinned_sources(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PinnedSourcesSyncResponse:
+    try:
+        payload = sync_pinned_sources_to_kb(
+            db,
+            owner=current_user,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"同步失败: {exc}") from exc
+    return PinnedSourcesSyncResponse.model_validate(payload)
 
 
 @router.patch("/{knowledge_base_id}", response_model=KnowledgeBaseRead)
@@ -781,7 +800,7 @@ def creator_list_documents(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该知识库")
 
     docs = list_documents(db, knowledge_base_id)
@@ -845,7 +864,7 @@ def creator_delete_document(
     kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.id == knowledge_base_id))
     if kb is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
-    if not _can_manage_kb(current_user, kb.owner_id):
+    if not can_edit_kb(db, current_user=current_user, kb=kb):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作该知识库")
 
     success = delete_document(db, knowledge_base_id, document_id)

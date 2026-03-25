@@ -538,6 +538,149 @@ _SECTION_KEYWORDS = {
     "loop": ["loop", "循环"],
 }
 
+_CHORD_TOKEN_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9#b])"
+    r"([A-Ga-g](?:#|b)?(?:maj7|maj9|maj|min|m|dim|aug|sus2|sus4|add9|7|9|11|13)?(?:/[A-Ga-g](?:#|b)?)?)"
+    r"(?![A-Za-z0-9])"
+)
+
+
+def _normalize_chord_token(token: str) -> str:
+    raw = (token or "").strip()
+    if not raw:
+        return ""
+
+    if "/" in raw:
+        head, bass = raw.split("/", 1)
+    else:
+        head, bass = raw, ""
+
+    if not head:
+        return ""
+
+    root = head[0].upper()
+    index = 1
+    if len(head) > 1 and head[1] in {"#", "b"}:
+        root += head[1]
+        index = 2
+
+    quality = head[index:]
+    normalized_quality = quality.lower()
+    normalized_quality = normalized_quality.replace("major", "maj")
+    normalized_quality = normalized_quality.replace("minor", "m")
+    normalized_quality = normalized_quality.replace("min", "m")
+
+    normalized = f"{root}{normalized_quality}"
+    bass = bass.strip()
+    if bass:
+        bass_root = bass[0].upper()
+        if len(bass) > 1 and bass[1] in {"#", "b"}:
+            bass_root += bass[1]
+        normalized = f"{normalized}/{bass_root}"
+    return normalized
+
+
+def _extract_user_progression(question: str) -> list[str]:
+    text = question or ""
+    if not text.strip():
+        return []
+
+    matches = list(_CHORD_TOKEN_PATTERN.finditer(text))
+    if not matches:
+        return []
+
+    clusters: list[list[str]] = []
+    current_cluster: list[str] = []
+    previous_end = -1
+
+    for matched in matches:
+        token = _normalize_chord_token(matched.group(1))
+        if not token:
+            continue
+
+        if not current_cluster:
+            current_cluster = [token]
+            previous_end = matched.end()
+            continue
+
+        between = text[previous_end:matched.start()]
+        if re.fullmatch(r"[\s,，、/|\\\-~至到:：]*", between):
+            current_cluster.append(token)
+        else:
+            if len(current_cluster) >= 3:
+                clusters.append(current_cluster)
+            current_cluster = [token]
+        previous_end = matched.end()
+
+    if len(current_cluster) >= 3:
+        clusters.append(current_cluster)
+
+    if not clusters:
+        return []
+
+    best_cluster = max(clusters, key=len)
+    unique: list[str] = []
+    for chord in best_cluster:
+        if chord not in unique:
+            unique.append(chord)
+    return unique[:8]
+
+
+def _decorate_chord(chord: str) -> str:
+    lowered = chord.lower()
+    if any(item in lowered for item in ["maj", "dim", "aug", "sus", "add", "7", "9", "11", "13"]):
+        return chord
+    if lowered.endswith("m"):
+        return f"{chord}7"
+    return f"{chord}add9"
+
+
+def _bars_line(chords: list[str], *, bars: int) -> str:
+    if not chords:
+        return ""
+    repeated = (chords * ((bars + len(chords) - 1) // len(chords)))[:bars]
+    return " | ".join(repeated)
+
+
+def _roman_in_c_major(chords: list[str]) -> list[str]:
+    if not chords:
+        return []
+
+    degree_map = {
+        ("C", "major"): "I",
+        ("D", "minor"): "ii",
+        ("E", "minor"): "iii",
+        ("F", "major"): "IV",
+        ("G", "major"): "V",
+        ("A", "minor"): "vi",
+        ("B", "diminished"): "vii°",
+    }
+
+    romans: list[str] = []
+    for chord in chords:
+        head = chord.split("/", 1)[0]
+        root = head[0].upper()
+        pos = 1
+        if len(head) > 1 and head[1] in {"#", "b"}:
+            root += head[1]
+            pos = 2
+        quality = head[pos:].lower()
+
+        if quality.startswith("maj") or quality == "":
+            quality_key = "major"
+        elif quality.startswith("m") and not quality.startswith("maj"):
+            quality_key = "minor"
+        elif "dim" in quality:
+            quality_key = "diminished"
+        else:
+            return []
+
+        mapped = degree_map.get((root, quality_key))
+        if not mapped:
+            return []
+        romans.append(mapped)
+    return romans
+
 _STYLE_ARRANGEMENT_GUIDE: dict[str, dict[str, str]] = {
     "pop": {
         "instruments": "主歌钢琴或分解和弦吉他铺底，副歌叠加 Pad、双层和声与主旋律反向 Counter。",
@@ -597,10 +740,12 @@ def extract_composition_preferences(question: str) -> dict[str, Any]:
             mood = key
             break
 
+    matched_sections: list[str] = []
     for key, values in _SECTION_KEYWORDS.items():
         if any(item in lowered for item in values):
-            section = key
-            break
+            matched_sections.append(key)
+    if len(matched_sections) == 1:
+        section = matched_sections[0]
 
     limit = 3
     count_match = re.search(r"(\d+)\s*(?:个|组|套|条)?(?:和弦|方案|进[行行])", lowered)
@@ -611,11 +756,16 @@ def extract_composition_preferences(question: str) -> dict[str, Any]:
         except ValueError:
             limit = 3
 
+    input_progression = _extract_user_progression(question)
+    if input_progression:
+        limit = max(limit, 1)
+
     return {
         "style": style,
         "mood": mood,
         "section": section,
         "limit": limit,
+        "input_progression": input_progression,
     }
 
 
@@ -806,9 +956,32 @@ def build_composition_guidance_markdown(
     style: str | None = None,
     mood: str | None = None,
     section: str | None = None,
+    input_progression: list[str] | None = None,
 ) -> str:
     demo = demo_signals or {}
     guide = _style_guide(style)
+
+    preferred = [item for item in (input_progression or []) if item]
+    base_progression = preferred
+    if not base_progression and progressions:
+        base_progression = list(progressions[0].get("progression") or [])[:4]
+    if not base_progression and demo.get("primary_chords"):
+        base_progression = list(demo.get("primary_chords") or [])[:4]
+    if not base_progression:
+        base_progression = ["C", "G", "Am", "F"]
+
+    chorus_progression = [_decorate_chord(item) for item in base_progression]
+    roman = _roman_in_c_major(base_progression)
+
+    verse_bars = _bars_line(base_progression, bars=8)
+    pre_bars_source = [
+        base_progression[min(2, len(base_progression) - 1)],
+        base_progression[-1],
+        base_progression[min(1, len(base_progression) - 1)],
+        base_progression[min(1, len(base_progression) - 1)],
+    ]
+    pre_bars = _bars_line(pre_bars_source, bars=4)
+    chorus_bars = _bars_line(chorus_progression, bars=8)
 
     lines: list[str] = ["## AI 作曲建议"]
     if style:
@@ -825,24 +998,51 @@ def build_composition_guidance_markdown(
         lines.append(f"- Demo 速度参考：约 {round(float(demo['tempo_bpm']), 1)} BPM")
     if demo.get("primary_chords"):
         lines.append("- Demo 常见和弦：" + " - ".join(list(demo["primary_chords"])[:4]))
+    if preferred:
+        lines.append("- 用户指定和弦：" + " - ".join(preferred))
 
     lines.append("")
-    lines.append("## 推荐和弦方案")
-    if not progressions:
-        lines.append("- 当前条件未匹配到模板，可先放宽风格/情绪筛选。")
-    else:
-        for idx, item in enumerate(progressions, start=1):
-            lines.append(f"### 方案 {idx}: {item['name']}")
-            lines.append(f"- 和弦进行：{' - '.join(item['progression'])}")
-            lines.append(f"- Roman Numeral：{' - '.join(item['roman_numerals'])}")
-            lines.append(f"- 建议速度：{item.get('tempo_range') or '按演唱舒适区间设置'}")
-            lines.append(f"- 段落结构（8 小节）：{item['progression'][0]} | {item['progression'][1]} | {item['progression'][2]} | {item['progression'][3]} | {item['progression'][0]} | {item['progression'][1]} | {item['progression'][2]} | {item['progression'][3]}")
-            lines.append(f"- 配器建议：{guide['instruments']}")
-            lines.append(f"- Bass 走向：{guide['bass']}")
-            lines.append(f"- 鼓型建议：{guide['drums']}")
-            if item.get("arrangement_tip"):
-                lines.append(f"- 模板补充：{item['arrangement_tip']}")
-            lines.append("")
+    lines.append("## 旋律建议")
+    lines.append("- 主歌先用级进和重复动机，建议每 2 小节留 1 拍空白给歌词呼吸。")
+    lines.append("- 副歌把音区整体上移 3-5 度，句尾增加四度或五度跳进做记忆点。")
+    lines.append("- 可先写 4 音 Hook（例如 3-2-1-5），再做一次节奏位移形成第二句。")
+    lines.append("- 落点建议：强拍优先落在当前和弦的 1/3/5 音，弱拍用经过音连接。")
+
+    lines.append("")
+    lines.append("## 和弦进行细化")
+    lines.append("- 主进行：" + " - ".join(base_progression))
+    if roman:
+        lines.append("- Roman Numeral（按 C 大调理解）：" + " - ".join(roman))
+    lines.append(f"- 主歌 8 小节：{verse_bars}")
+    lines.append(f"- 预副歌 4 小节（过渡）：{pre_bars}")
+    lines.append(f"- 副歌 8 小节（扩展和弦色彩）：{chorus_bars}")
+    if progressions:
+        top = progressions[0]
+        lines.append(
+            f"- 可替换方案：{' - '.join(top.get('progression') or [])}"
+            f"（{top.get('name') or '热门模板'}）"
+        )
+
+    lines.append("")
+    lines.append("## 编曲层次")
+    lines.append("- 主歌（1-8 小节）：低密度编配，保留主唱空间；" + guide["instruments"])
+    lines.append("- 预副歌（9-12 小节）：提高张力，增加铺底与上行过渡；Bass 以经过音连接到副歌。")
+    lines.append("- 副歌（13-20 小节）：叠加高频和声与对位线，鼓组全开形成能量峰值。")
+    lines.append("- Bass 建议：" + guide["bass"])
+
+    lines.append("")
+    lines.append("## 节奏建议")
+    lines.append("- 拍号建议：4/4。主歌用 8 分音符为主，副歌加入 16 分切分强化推进。")
+    lines.append("- 鼓型建议：" + guide["drums"])
+    lines.append("- 人声节奏：主歌偏口语化，副歌缩短字时值并增加弱起进入。")
+    lines.append("- 段落对比：副歌开镲密度与军鼓力度至少比主歌提升一级。")
+
+    lines.append("")
+    lines.append("## 主歌到副歌结构")
+    lines.append("- 1-8 小节（主歌）：先讲故事，旋律音区中低，编配留白。")
+    lines.append("- 9-12 小节（预副歌）：节奏逐步加密，和声向上，制造期待。")
+    lines.append("- 13-20 小节（副歌）：旋律上扬并重复 Hook，鼓与和声同时释放。")
+    lines.append("- 20 小节后：可回到主歌 2 或进入间奏，再次抬升到副歌。")
 
     lines.append("## 下一步制作建议")
     lines.append("- 先固定一组和弦与速度，录制 8 小节主旋律动机，再扩展到 16 小节。")

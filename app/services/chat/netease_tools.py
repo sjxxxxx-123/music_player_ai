@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -11,10 +14,33 @@ _NETEASE_BASE_URL = (
     or "http://localhost:3000"
 ).rstrip("/")
 
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_MUSIC_DOWNLOAD_DIR = _PROJECT_ROOT / "music_MP3"
+# 直接指向FastAPI后端端口（8000），不依赖前端代理
+# 这样前端直接从8081跳转到8000下载，不需要代理
+_DOWNLOAD_ROUTE_PREFIX = "http://localhost:8000/download/music"
+_AUTO_DOWNLOAD_MAX = 10
+
+
+def _request_headers(*, include_referer: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    cookie = (os.getenv("NETEASE_COOKIE") or "").strip()
+    if cookie:
+        headers["Cookie"] = cookie
+    if include_referer:
+        headers["User-Agent"] = "Mozilla/5.0"
+        headers["Referer"] = "https://music.163.com/"
+    return headers
+
 
 def _request_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
-        response = requests.get(f"{_NETEASE_BASE_URL}{path}", params=params or {}, timeout=15)
+        response = requests.get(
+            f"{_NETEASE_BASE_URL}{path}",
+            params=params or {},
+            headers=_request_headers(),
+            timeout=15,
+        )
         response.raise_for_status()
         payload = response.json()
         return {"success": True, "data": payload}
@@ -25,6 +51,123 @@ def _request_get(path: str, params: dict[str, Any] | None = None) -> dict[str, A
             "path": path,
             "base_url": _NETEASE_BASE_URL,
         }
+
+
+def _to_positive_int(value: Any) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _safe_mp3_name(value: str, fallback: str) -> str:
+    name = (value or "").strip() or fallback
+    name = re.sub(r"[\\/:*?\"<>|]", "_", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name[:120] or fallback
+
+
+def _song_web_url(song_id: int) -> str:
+    return f"https://music.163.com/#/song?id={song_id}"
+
+
+def _fetch_song_download_url(song_id: int, level: str = "exhigh") -> str | None:
+    first = _request_get("/song/download/url/v1", {"id": song_id, "level": level})
+    if first.get("success"):
+        data = first.get("data") or {}
+        if data.get("code") == 200:
+            rows = data.get("data")
+            if isinstance(rows, list) and rows:
+                url = rows[0].get("url")
+                if isinstance(url, str) and url.strip():
+                    return url
+            if isinstance(rows, dict):
+                url = rows.get("url")
+                if isinstance(url, str) and url.strip():
+                    return url
+
+    second = _request_get("/song/url/v1", {"id": song_id, "level": level})
+    if second.get("success"):
+        data = second.get("data") or {}
+        if data.get("code") == 200:
+            rows = data.get("data")
+            if isinstance(rows, list) and rows:
+                url = rows[0].get("url")
+                if isinstance(url, str) and url.strip():
+                    return url
+            if isinstance(rows, dict):
+                url = rows.get("url")
+                if isinstance(url, str) and url.strip():
+                    return url
+    return None
+
+
+def _is_preview_fragment(song_row: dict[str, Any] | None) -> bool:
+    if not isinstance(song_row, dict):
+        return False
+    free_trial = song_row.get("freeTrialInfo")
+    if not isinstance(free_trial, dict):
+        return False
+    start = free_trial.get("start")
+    end = free_trial.get("end")
+    try:
+        start_sec = int(start)
+        end_sec = int(end)
+    except (TypeError, ValueError):
+        return False
+    return start_sec <= 0 and 0 < end_sec <= 30
+
+
+def _fetch_song_url_metadata(song_id: int, level: str = "exhigh") -> dict[str, Any] | None:
+    result = _request_get("/song/url/v1", {"id": song_id, "level": level})
+    if not result.get("success"):
+        return None
+    data = result.get("data") or {}
+    if data.get("code") != 200:
+        return None
+    rows = data.get("data")
+    if isinstance(rows, list) and rows:
+        row = rows[0]
+        return row if isinstance(row, dict) else None
+    if isinstance(rows, dict):
+        return rows
+    return None
+
+
+def _download_song_mp3(song_id: int, song_name: str) -> dict[str, Any]:
+    # 先拿元信息，识别 30 秒试听片段，避免把试听误当成完整版下载。
+    song_meta = _fetch_song_url_metadata(song_id)
+    if _is_preview_fragment(song_meta):
+        return {"success": False, "error": "仅提供30秒试听（版权限制）"}
+
+    download_url = _fetch_song_download_url(song_id)
+    if not download_url:
+        return {"success": False, "error": "未获取到下载链接"}
+
+    _MUSIC_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = _safe_mp3_name(song_name, fallback=f"song_{song_id}")
+    file_name = f"{safe_name}_{song_id}.mp3"
+    encoded_file_name = quote(file_name)
+    target_path = (_MUSIC_DOWNLOAD_DIR / file_name).resolve()
+
+    try:
+        response = requests.get(
+            download_url,
+            headers=_request_headers(include_referer=True),
+            timeout=30,
+        )
+        response.raise_for_status()
+        target_path.write_bytes(response.content)
+    except Exception as exc:
+        return {"success": False, "error": f"下载失败: {exc}"}
+
+    return {
+        "success": True,
+        "file_name": file_name,
+        "file_path": str(target_path),
+        "download_url": f"{_DOWNLOAD_ROUTE_PREFIX}/{encoded_file_name}",
+    }
 
 
 def search_song(*, keyword: str, limit: int = 10) -> dict[str, Any]:
@@ -42,18 +185,36 @@ def search_song(*, keyword: str, limit: int = 10) -> dict[str, Any]:
     songs = data.get("result", {}).get("songs", []) or []
     items: list[dict[str, Any]] = []
     for song in songs:
+        song_id = _to_positive_int(song.get("id"))
         artists = [a.get("name") for a in (song.get("artists") or song.get("ar") or []) if a.get("name")]
         album = song.get("album") or song.get("al") or {}
         items.append(
             {
-                "id": song.get("id"),
+                "id": song_id,
                 "name": song.get("name"),
                 "artists": artists,
                 "album": album.get("name"),
                 "duration_ms": song.get("duration") or song.get("dt"),
                 "popularity": song.get("popularity") or song.get("pop"),
+                "song_url": _song_web_url(song_id) if song_id is not None else None,
+                "download_url": None,
+                "downloaded": False,
             }
         )
+
+    # 搜索后尝试下载前 N 首，默认与前端展示条数保持一致（最多 10 首）。
+    for item in items[: min(len(items), _AUTO_DOWNLOAD_MAX)]:
+        song_id = _to_positive_int(item.get("id"))
+        if song_id is None:
+            continue
+        download_result = _download_song_mp3(song_id=song_id, song_name=str(item.get("name") or ""))
+        if download_result.get("success"):
+            item["download_url"] = download_result.get("download_url")
+            item["file_name"] = download_result.get("file_name")
+            item["file_path"] = download_result.get("file_path")
+            item["downloaded"] = True
+        else:
+            item["download_error"] = download_result.get("error")
 
     return {
         "success": True,

@@ -32,3 +32,4 @@ CrePage.vue
 .vscode
 .idea
 data/knowledge_bases/metadata/*
+*.pdf

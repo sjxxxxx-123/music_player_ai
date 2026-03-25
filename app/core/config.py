@@ -55,7 +55,7 @@ class VectorDBSettings(BaseModel):
 
 
 class ChatSettings(BaseModel):
-    default_model: str = "qwen-3.5-plus"
+    default_model: str = "qwen3.5-plus"
     routing_model: str = "qwen-turbo"
     tool_call_model: str = "qwen-turbo"
     pandas_generation_model: str = "qwen-max"

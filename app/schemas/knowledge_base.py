@@ -235,6 +235,18 @@ class PinnedKBSyncResponse(BaseModel):
     indexed_at: str
 
 
+class PinnedSourcesSyncResponse(BaseModel):
+    knowledge_base_id: int
+    knowledge_base_name: str
+    added_count: int
+    updated_count: int
+    deleted_count: int
+    added_files: list[str]
+    updated_files: list[str]
+    deleted_files: list[str]
+    synced_at: str
+
+
 class SourcesYamlUpdateRequest(BaseModel):
     content: str = Field(description="sources.yaml 的完整内容")
 

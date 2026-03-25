@@ -28,7 +28,7 @@ class QwenAsyncClient:
             "QWEN_BASE_URL",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",
         )
-        self._default_model = os.getenv("QWEN_MODEL", "qwen-3.5-plus")
+        self._default_model = os.getenv("QWEN_MODEL", "qwen3.5-plus")
         self._client: AsyncOpenAI | None = None
 
     def _ensure_client(self) -> AsyncOpenAI:

@@ -10,7 +10,11 @@ from typing import Any
 import torch
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from sentence_transformers import SentenceTransformer
+
+try:
+    from chromadb.errors import InvalidDimensionException
+except Exception:  # pragma: no cover - chromadb 版本兼容兜底
+    InvalidDimensionException = Exception
 
 from app.core.chroma import get_chroma_client
 from app.core.config import BASE_DIR, settings
@@ -21,112 +25,6 @@ from app.schemas.chat import RetrievalFilter, SourceItem
 from app.services.document_service import _get_embedding_model as _get_ingestion_embedding_model
 
 logger = logging.getLogger(__name__)
-
-_embedding_model = None
-_embedding_model_type = None
-
-
-def _resolve_local_model_path() -> Path | None:
-    """解析本地 embedding 模型路径，兼容新旧目录结构。"""
-    configured_root = Path(settings.models.model_root_path)
-    if not configured_root.is_absolute():
-        configured_root = (BASE_DIR / configured_root).resolve()
-
-    default_model = settings.models.default_embedding_model
-    legacy_root = Path(__file__).resolve().parent.parent.parent / "schemas" / "local_models"
-    candidates = [
-        configured_root / default_model,
-        configured_root,
-        configured_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
-        legacy_root / f"models--BAAI--{default_model}" / "snapshots" / "f03589ceff5aac7111bd60cfc7d497ca17ecac65",
-    ]
-
-    for path in candidates:
-        if path.exists():
-            return path
-    return None
-
-
-def _try_load_local_model():
-    """尝试加载本地 BGE Embedding 模型"""
-    global _embedding_model, _embedding_model_type
-    try:
-        model_path = _resolve_local_model_path()
-        if model_path is None:
-            logger.warning("本地 embedding 模型路径不存在（已检查 config.models.model_root_path 与 legacy 路径）")
-            return False
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"尝试加载本地 BGE 模型，设备: {device}")
-        logger.info(f"模型路径: {model_path}")
-
-        _embedding_model = SentenceTransformer(
-            model_name_or_path=str(model_path),
-            device=device,
-            cache_folder=str((BASE_DIR / settings.models.model_root_path).resolve())
-        )
-        _embedding_model_type = "local_bge"
-        logger.info("✅ 本地 BGE 模型加载成功")
-        return True
-    except Exception as e:
-        logger.warning(f"❌ 本地 BGE 模型加载失败: {str(e)}")
-        return False
-
-
-def _try_load_qwen_model():
-    """尝试加载千问 Embedding 模型"""
-    global _embedding_model, _embedding_model_type
-    try:
-        from langchain_community.embeddings import DashScopeEmbeddings
-
-        api_key = os.getenv("DASHSCOPE_API_KEY") or os.getenv("QWEN_API_KEY")
-        if not api_key:
-            raise ValueError("未配置 DASHSCOPE_API_KEY 或 QWEN_API_KEY")
-
-        logger.info("尝试加载千问模型")
-        _embedding_model = DashScopeEmbeddings(
-            model="text-embedding-v2",
-            dashscope_api_key=api_key,
-        )
-        _embedding_model_type = "qwen"
-        logger.info("✅ 千问模型加载成功")
-        return True
-    except Exception as e:
-        logger.warning(f"❌ 千问模型加载失败: {str(e)}")
-        return False
-
-
-def _get_embedding_model():
-    """获取 Embedding 模型（与文档入库保持一致）。"""
-    global _embedding_model, _embedding_model_type
-    if _embedding_model is not None:
-        return _embedding_model, _embedding_model_type
-
-    model, model_type = _get_ingestion_embedding_model()
-    _embedding_model = model
-    _embedding_model_type = model_type
-    return _embedding_model, _embedding_model_type
-
-
-def _embed_query(query: str):
-    """使用与存储时相同的模型生成查询向量。"""
-    model, model_type = _get_embedding_model()
-    logger.info(f"使用模型类型: {model_type} 生成查询向量")
-
-    if hasattr(model, "encode"):
-        embedding = model.encode(
-            query,
-            normalize_embeddings=True,
-            convert_to_numpy=True
-        )
-        return embedding.tolist()
-    if hasattr(model, "embed_query"):
-        embeddings = model.embed_query(query)
-        return embeddings
-    if hasattr(model, "embed_documents"):
-        embeddings = model.embed_documents([query])
-        return embeddings[0] if embeddings else []
-    raise ValueError(f"未知的模型能力: {model_type}")
 
 _KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
@@ -312,12 +210,23 @@ def _is_conversation_source(metadata: dict[str, Any]) -> bool:
     return doc_type == "conversation"
 
 
+def _is_dimension_mismatch_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "embedding dimension" in text and "collection dimensionality" in text
+
+
+def _is_collection_not_found_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "does not exist" in text or "not found" in text or "unknown collection" in text
+
+
 def resolve_target_knowledge_bases(
     *,
     db: Session,
     user_id: int,
     knowledge_base_id: int | None,
     knowledge_base_ids: list[int] | None,
+    enable_pinned_kb: bool = False,
 ) -> list[KnowledgeBase]:
     selected: set[int] = set(knowledge_base_ids or [])
     if knowledge_base_id is not None:
@@ -337,21 +246,35 @@ def resolve_target_knowledge_bases(
         if not _is_logically_deleted(row.id) and _is_retrieval_enabled(row.id)
     ]
 
-    if selected:
-        rows = [row for row in all_accessible_rows if row.id in selected]
-    else:
-        rows = list(all_accessible_rows)
-
-    # 自动包含已启用置顶知识库（不重复）
-    existing = {row.id for row in rows}
-    pinned_rows = [row for row in all_accessible_rows if _is_enabled_pinned_kb(row.id)]
-    for row in pinned_rows:
-        if row.id not in existing:
-            rows.append(row)
-            existing.add(row.id)
+    rows = []
+    # 只在enable_pinned_kb为true时包含置顶知识库
+    if enable_pinned_kb:
+        pinned_rows = [row for row in all_accessible_rows if _is_enabled_pinned_kb(row.id)]
+        rows.extend(pinned_rows)
 
     rows.sort(key=lambda item: item.id)
     return rows
+
+
+def _embed_query(query: str):
+    """使用与存储时相同的模型生成查询向量"""
+    from app.services.document_service import _get_embedding_model
+
+    model, model_type, model_backend = _get_embedding_model()
+    logger.info(f"使用模型类型: {model_type} ({model_backend}) 生成查询向量")
+
+    if model_backend == "local":
+        embedding = model.encode(
+            query,
+            normalize_embeddings=True,
+            convert_to_numpy=True
+        )
+        return embedding.tolist()
+    elif model_backend in {"dashscope", "qwen"}:
+        embeddings = model.embed_query(query)
+        return embeddings
+    else:
+        raise ValueError(f"未知的模型类型: {model_backend}")
 
 
 def retrieve_knowledge_sources(
@@ -369,20 +292,39 @@ def retrieve_knowledge_sources(
     chroma = get_chroma_client()
     sources: list[SourceItem] = []
     
-    # 生成查询向量
+    # 生成查询向量（使用与入库相同的模型）
     query_embedding = _embed_query(query)
     
     for kb in knowledge_bases:
-        collection = chroma.get_or_create_collection(name=kb.chroma_collection_name)
         try:
-            rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+            collection = chroma.get_collection(name=kb.chroma_collection_name)
         except Exception as exc:
-            # 避免单个知识库维度不一致导致通用聊天整体失败。
-            if "dimension" in str(exc).lower() and "embedding" in str(exc).lower():
+            if _is_collection_not_found_error(exc):
                 logger.warning(
-                    "跳过维度不匹配的知识库检索: kb_id=%s, collection=%s, error=%s",
+                    "跳过知识库检索（集合不存在）: kb_id=%s, collection=%s",
                     kb.id,
                     kb.chroma_collection_name,
+                )
+                continue
+            raise
+        try:
+            rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+        except InvalidDimensionException as exc:
+            logger.warning(
+                "跳过知识库检索（向量维度不匹配）: kb_id=%s, collection=%s, kb_model=%s, error=%s",
+                kb.id,
+                kb.chroma_collection_name,
+                getattr(kb, "embedding_model_name", None),
+                str(exc),
+            )
+            continue
+        except Exception as exc:
+            if _is_dimension_mismatch_error(exc):
+                logger.warning(
+                    "跳过知识库检索（向量维度不匹配）: kb_id=%s, collection=%s, kb_model=%s, error=%s",
+                    kb.id,
+                    kb.chroma_collection_name,
+                    getattr(kb, "embedding_model_name", None),
                     str(exc),
                 )
                 continue
