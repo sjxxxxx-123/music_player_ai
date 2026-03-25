@@ -26,6 +26,13 @@ models:
     backend: dashscope
     remote_model: text-embedding-v2
     enabled: true
+  - name: models--BAAI--bge-base-zh-v1.5
+    path: F:\music_player_ai_python\app\schemas\local_models\models--BAAI--bge-base-zh-v1.5\snapshots\f03589ceff5aac7111bd60cfc7d497ca17ecac65
+    dimension: 768
+    description: 自动发现的本地模型目录
+    backend: local
+    remote_model: null
+    enabled: true
 vector_db:
   chroma_persist_path: ./data/chroma
 chat:

@@ -18,6 +18,7 @@ from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
 from app.schemas.chat import RetrievalFilter, SourceItem
+from app.services.document_service import _get_embedding_model as _get_ingestion_embedding_model
 
 logger = logging.getLogger(__name__)
 
@@ -96,41 +97,36 @@ def _try_load_qwen_model():
 
 
 def _get_embedding_model():
-    """获取 Embedding 模型（优先本地，失败则用千问）"""
+    """获取 Embedding 模型（与文档入库保持一致）。"""
     global _embedding_model, _embedding_model_type
     if _embedding_model is not None:
         return _embedding_model, _embedding_model_type
 
-    logger.info("开始初始化 Embedding 模型...")
-
-    if _try_load_local_model():
-        logger.info(f"当前使用模型: {_embedding_model_type}")
-        return _embedding_model, _embedding_model_type
-
-    if _try_load_qwen_model():
-        logger.info(f"当前使用模型: {_embedding_model_type}")
-        return _embedding_model, _embedding_model_type
-
-    raise RuntimeError("无法加载任何 Embedding 模型，请检查本地模型或千问 API 配置")
+    model, model_type = _get_ingestion_embedding_model()
+    _embedding_model = model
+    _embedding_model_type = model_type
+    return _embedding_model, _embedding_model_type
 
 
 def _embed_query(query: str):
-    """使用与存储时相同的模型生成查询向量"""
+    """使用与存储时相同的模型生成查询向量。"""
     model, model_type = _get_embedding_model()
     logger.info(f"使用模型类型: {model_type} 生成查询向量")
-    
-    if model_type == "local_bge":
+
+    if hasattr(model, "encode"):
         embedding = model.encode(
             query,
             normalize_embeddings=True,
             convert_to_numpy=True
         )
         return embedding.tolist()
-    elif model_type == "qwen":
+    if hasattr(model, "embed_query"):
         embeddings = model.embed_query(query)
         return embeddings
-    else:
-        raise ValueError(f"未知的模型类型: {model_type}")
+    if hasattr(model, "embed_documents"):
+        embeddings = model.embed_documents([query])
+        return embeddings[0] if embeddings else []
+    raise ValueError(f"未知的模型能力: {model_type}")
 
 _KB_META_DIR = BASE_DIR / "data" / "knowledge_bases" / "metadata"
 
@@ -378,7 +374,19 @@ def retrieve_knowledge_sources(
     
     for kb in knowledge_bases:
         collection = chroma.get_or_create_collection(name=kb.chroma_collection_name)
-        rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+        try:
+            rows: dict[str, Any] = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+        except Exception as exc:
+            # 避免单个知识库维度不一致导致通用聊天整体失败。
+            if "dimension" in str(exc).lower() and "embedding" in str(exc).lower():
+                logger.warning(
+                    "跳过维度不匹配的知识库检索: kb_id=%s, collection=%s, error=%s",
+                    kb.id,
+                    kb.chroma_collection_name,
+                    str(exc),
+                )
+                continue
+            raise
 
         documents = rows.get("documents", [[]])[0]
         distances = rows.get("distances", [[]])[0]

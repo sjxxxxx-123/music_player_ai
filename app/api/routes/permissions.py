@@ -101,7 +101,7 @@ def assign_role(
     if role is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="角色不存在")
 
-    assignment = assign_role_to_user(db, user_id=user_id, role_id=role.id)
+    assignment = assign_role_to_user(db, user=user, role=role)
     return UserRoleAssignmentRead.model_validate(assignment)
 
 
