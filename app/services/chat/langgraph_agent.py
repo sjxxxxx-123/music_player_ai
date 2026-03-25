@@ -1137,8 +1137,9 @@ def _tool_use_node(state: AgentState) -> AgentState:
                 general_state = _general_node(state)
                 return general_state
 
-            # 无可用知识库时，直接基于工具结果生成答案
-            if state["enable_llm_enhancement"] and llm_gateway.enabled:
+            # 无可用知识库时，直接基于工具结果生成答案。
+            # 对歌曲搜索结果保留后端生成的下载链接，避免模型改写成不可访问的相对路径。
+            if picked_name != "netease_search_song" and state["enable_llm_enhancement"] and llm_gateway.enabled:
                 prompt = [
                     {
                         "role": "system",

@@ -59,9 +59,19 @@ scripts/      # 辅助脚本
    - *(可选)* `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_PASSWORD` 用于初始化管理员账号。
 
 3. **启动服务**
+
+   python:
+
    ```bash
    uvicorn app.main:app --reload
    ```
+   前端:
+
+   ```bash
+   npm run serve
+   ```
+
+
 
 ## 🔗 核心 API 端点概览
 

@@ -1,5 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pathlib import Path
+from urllib.parse import unquote
 
 from app.api.router import api_router
 from app.api.routes.qwen_proxy import router as qwen_proxy_router
@@ -63,6 +65,37 @@ def health() -> dict[str, str]:
 app.include_router(api_router, prefix="/api/v1")
 app.include_router(qwen_proxy_router)
 app.include_router(unified_chat_router)
+
+
+# 公开的音乐文件下载端点（不受任何拦截器影响）
+from fastapi import HTTPException, status
+from fastapi.responses import FileResponse
+
+_MUSIC_DOWNLOAD_DIR = (Path(__file__).resolve().parents[1] / "music_MP3").resolve()
+
+@app.get("/download/music/{file_name}", tags=["public"])
+async def download_public_music(file_name: str) -> FileResponse:
+    """
+    公开的MP3下载端点，不需要认证
+    前端可以使用这个URL下载MP3文件而不会触发认证拦截器
+    """
+    # 对URL编码的文件名进行解码（处理中文等特殊字符）
+    decoded_file_name = unquote(file_name)
+    safe_name = Path(decoded_file_name).name
+    if safe_name != decoded_file_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法文件名")
+    
+    target = (_MUSIC_DOWNLOAD_DIR / safe_name).resolve()
+    if _MUSIC_DOWNLOAD_DIR not in target.parents or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+    
+    return FileResponse(
+        path=str(target),
+        filename=safe_name,
+        media_type="audio/mpeg",
+    )
+
+
 
 
 def _normalize_prefix(prefix: str) -> str:

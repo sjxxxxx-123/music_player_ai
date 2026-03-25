@@ -431,6 +431,74 @@ class ToolRegistry:
         return result
 
     def _build_netease_markdown(self, *, name: str, payload: dict[str, Any]) -> str:
+        if name == "netease_search_song":
+            rows = payload.get("songs") if isinstance(payload, dict) else None
+            songs = rows if isinstance(rows, list) else []
+            keyword = str(payload.get("keyword") or "")
+            total = int(payload.get("count") or len(songs))
+            shown = songs[:10]
+            downloadable = 0
+            failed = 0
+            for song in shown:
+                if not isinstance(song, dict):
+                    continue
+                if str(song.get("download_url") or "").strip():
+                    downloadable += 1
+                else:
+                    failed += 1
+
+            lines = [
+                "## 歌曲搜索结果",
+                f"### “{keyword}”",
+                "",
+                f"- 命中: `{total}` 首",
+                f"- 已展示: `{len(shown)}` 首",
+                f"- 可下载: `{downloadable}` 首",
+                f"- 暂不可下载: `{failed}` 首",
+                "",
+                "| # | 歌曲 | 歌手 | 播放 | 下载 |",
+                "|---|---|---|---|---|",
+            ]
+
+            for idx, song in enumerate(shown, start=1):
+                if not isinstance(song, dict):
+                    continue
+                song_id = song.get("id")
+                title = str(song.get("name") or "未知歌曲")
+                artists = song.get("artists") or []
+                artists_text = ", ".join(str(x) for x in artists if x) if isinstance(artists, list) else "未知"
+                artists_text = artists_text or "未知"
+                song_url = str(song.get("song_url") or "").strip()
+                download_url = str(song.get("download_url") or "").strip()
+                download_error = str(song.get("download_error") or "").strip()
+
+                title_cell = f"{title} (ID: {song_id})"
+                play_cell = f"[播放页]({song_url})" if song_url else "-"
+                if download_url:
+                    download_cell = f"[下载MP3]({download_url})"
+                elif download_error:
+                    download_cell = f"不可用：{download_error}"
+                else:
+                    download_cell = "不可用：未返回下载链接"
+
+                lines.append(
+                    f"| {idx} | {title_cell} | {artists_text} | {play_cell} | {download_cell} |"
+                )
+
+            if not shown:
+                lines.append("\n未返回歌曲结果。")
+
+            lines.extend(
+                [
+                    "",
+                    "### 下一步",
+                    "- 回复 `1`：推荐这批歌曲里的相似曲风",
+                    "- 回复 `2`：只保留“可下载”歌曲",
+                    "- 回复 `3`：将这次结果写入知识库",
+                ]
+            )
+            return "\n".join(lines)
+
         pretty = _truncate_text(json.dumps(payload, ensure_ascii=False, indent=2), max_chars=5000)
         return (
             f"## 工具执行结果（{name}）\n"

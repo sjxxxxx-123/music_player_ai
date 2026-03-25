@@ -7,10 +7,11 @@ import time
 from pathlib import Path
 from collections.abc import Generator
 from uuid import uuid4
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi import HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_roles
@@ -66,6 +67,7 @@ from app.services.asr import ASRServiceError, analyze_reference_audio, transcrib
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 _SUPPORTED_AUDIO_EXTENSIONS = {"wav", "mp3", "m4a", "webm", "ogg", "flac"}
+_MUSIC_DOWNLOAD_DIR = (Path(__file__).resolve().parents[3] / "music_MP3").resolve()
 
 
 def _chunk_text(content: str, chunk_size: int) -> list[str]:
@@ -137,6 +139,29 @@ def _stream_openai_chunks(
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
     yield "data: [DONE]\\n\\n"
+
+
+@router.get(
+    "/music/files/{file_name}",
+    openapi_extra={"security": []},  # 标记为不需要安全认证
+)
+def download_music_file(file_name: str) -> FileResponse:
+    # 对URL编码的文件名进行解码（处理中文等特殊字符）
+    decoded_file_name = unquote(file_name)
+    safe_name = Path(decoded_file_name).name
+    if safe_name != decoded_file_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="非法文件名")
+
+    target = (_MUSIC_DOWNLOAD_DIR / safe_name).resolve()
+    if _MUSIC_DOWNLOAD_DIR not in target.parents or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文件不存在")
+
+    return FileResponse(
+        path=str(target),
+        filename=safe_name,
+        media_type="audio/mpeg",
+        headers={"X-Public-Endpoint": "true"},  # 告诉前端这是公开端点
+    )
 
 
 @router.post("/completions", response_model=ChatCompletionResponse)
