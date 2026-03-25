@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models.knowledge_base import KnowledgeBase
@@ -143,6 +143,59 @@ def assign_role_to_user(db: Session, *, user_id: int, role_id: int) -> UserRoleA
     db.commit()
     db.refresh(assignment)
     return assignment
+
+
+def resolve_role_by_identifier(db: Session, *, role_identifier: str) -> Role | None:
+    normalized = role_identifier.strip().lower()
+    if normalized.isdigit():
+        return db.get(Role, int(normalized))
+    return db.scalar(select(Role).where(Role.name == normalized))
+
+
+def revoke_role_from_user(
+    db: Session,
+    *,
+    user: User,
+    role: Role,
+) -> tuple[list[int], UserRole]:
+    assignment = db.scalar(
+        select(UserRoleAssignment).where(
+            UserRoleAssignment.user_id == user.id,
+            UserRoleAssignment.role_id == role.id,
+        )
+    )
+    if assignment is None:
+        return (list(), user.role)
+
+    db.delete(assignment)
+    db.flush()
+
+    remaining_role_ids = list(
+        db.scalars(
+            select(UserRoleAssignment.role_id).where(UserRoleAssignment.user_id == user.id)
+        ).all()
+    )
+
+    # Keep a minimum identity: if no extra role remains, fallback to base "user" role.
+    if not remaining_role_ids and user.role != UserRole.user:
+        user.role = UserRole.user
+        db.add(user)
+
+    db.commit()
+    db.refresh(user)
+    return (remaining_role_ids, user.role)
+
+
+def delete_custom_role(db: Session, *, role: Role) -> tuple[int, int]:
+    removed_assignment_count = db.query(UserRoleAssignment).filter(UserRoleAssignment.role_id == role.id).count()
+    removed_permission_binding_count = db.query(RolePermission).filter(RolePermission.role_id == role.id).count()
+
+    db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.role_id == role.id))
+    db.execute(delete(RolePermission).where(RolePermission.role_id == role.id))
+    db.delete(role)
+    db.commit()
+
+    return (removed_assignment_count, removed_permission_binding_count)
 
 
 def grant_kb_permission(
