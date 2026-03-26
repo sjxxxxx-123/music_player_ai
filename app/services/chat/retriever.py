@@ -22,6 +22,7 @@ from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User, UserRole
 from app.schemas.chat import RetrievalFilter, SourceItem
+from app.services.document_service import _get_embedding_model as _get_ingestion_embedding_model
 
 logger = logging.getLogger(__name__)
 

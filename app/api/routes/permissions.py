@@ -1,26 +1,32 @@
 ﻿from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.core.database import get_db
 from app.models.knowledge_base import KnowledgeBase
-from app.models.rbac import KnowledgeBasePermission, Permission, Role, RolePermission
+from app.models.rbac import KnowledgeBasePermission, Permission, Role, RolePermission, UserRoleAssignment
 from app.models.user import User, UserRole
 from app.schemas.rbac import (
     KBPermissionGrantRequest,
     KBPermissionMatrixItemRead,
     KBPermissionRead,
     PermissionOptionRead,
+    RoleDeleteResultRead,
     RoleCreate,
+    RoleListItemRead,
     RoleRead,
+    UserRoleRevokeResultRead,
     UserKBPermissionItemRead,
     UserRoleAssignmentRead,
 )
 from app.services.permission_service import (
     assign_role_to_user,
+    delete_custom_role,
     ensure_builtin_rbac,
     grant_kb_permission,
+    resolve_role_by_identifier,
+    revoke_role_from_user,
 )
 
 router = APIRouter(prefix="/permissions", tags=["permissions"])
@@ -76,23 +82,132 @@ def create_role(
     return RoleRead.model_validate(role)
 
 
-@router.post("/users/{user_id}/roles/{role_id}", response_model=UserRoleAssignmentRead)
+@router.post("/users/{user_id}/roles/{role_identifier}", response_model=UserRoleAssignmentRead)
 def assign_role(
     user_id: int,
-    role_id: int,
+    role_identifier: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles([UserRole.admin])),
 ) -> UserRoleAssignmentRead:
+    ensure_builtin_rbac(db)
+
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
 
-    role = db.get(Role, role_id)
+    # Accept both numeric role id and role name (e.g. "admin", "kb_admin").
+    role = resolve_role_by_identifier(db, role_identifier=role_identifier)
+
     if role is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="角色不存在")
 
-    assignment = assign_role_to_user(db, user_id=user_id, role_id=role_id)
+    assignment = assign_role_to_user(db, user=user, role=role)
     return UserRoleAssignmentRead.model_validate(assignment)
+
+
+@router.delete("/users/{user_id}/roles/{role_identifier}", response_model=UserRoleRevokeResultRead)
+def revoke_user_role(
+    user_id: int,
+    role_identifier: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.admin])),
+) -> UserRoleRevokeResultRead:
+    ensure_builtin_rbac(db)
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+
+    role = resolve_role_by_identifier(db, role_identifier=role_identifier)
+    if role is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="角色不存在")
+
+    assignment_exists = db.scalar(
+        select(UserRoleAssignment.id).where(
+            UserRoleAssignment.user_id == user_id,
+            UserRoleAssignment.role_id == role.id,
+        )
+    )
+    if assignment_exists is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="该用户未分配此角色")
+
+    remaining_role_ids, primary_role = revoke_role_from_user(db, user=user, role=role)
+    return UserRoleRevokeResultRead(
+        user_id=user.id,
+        revoked_role_id=role.id,
+        revoked_role_name=role.name,
+        primary_role=primary_role.value,
+        remaining_role_ids=remaining_role_ids,
+    )
+
+
+@router.get("/roles", response_model=list[RoleListItemRead])
+def list_roles(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.admin, UserRole.kb_admin])),
+) -> list[RoleListItemRead]:
+    ensure_builtin_rbac(db)
+
+    roles = list(db.scalars(select(Role).order_by(Role.id.asc())).all())
+    if not roles:
+        return []
+
+    role_ids = [role.id for role in roles]
+
+    role_permission_rows = list(
+        db.execute(
+            select(RolePermission.role_id, Permission.code)
+            .join(Permission, Permission.id == RolePermission.permission_id)
+            .where(RolePermission.role_id.in_(role_ids))
+        ).all()
+    )
+    permission_map: dict[int, list[str]] = {}
+    for role_id, code in role_permission_rows:
+        permission_map.setdefault(int(role_id), []).append(str(code))
+
+    assignment_counts = dict(
+        db.execute(
+            select(UserRoleAssignment.role_id, func.count(UserRoleAssignment.id))
+            .where(UserRoleAssignment.role_id.in_(role_ids))
+            .group_by(UserRoleAssignment.role_id)
+        ).all()
+    )
+
+    return [
+        RoleListItemRead(
+            id=role.id,
+            name=role.name,
+            description=role.description,
+            is_system=bool(role.is_system),
+            created_at=role.created_at,
+            permission_codes=sorted(permission_map.get(role.id, [])),
+            assigned_user_count=int(assignment_counts.get(role.id, 0)),
+        )
+        for role in roles
+    ]
+
+
+@router.delete("/roles/{role_identifier}", response_model=RoleDeleteResultRead)
+def delete_role(
+    role_identifier: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.admin])),
+) -> RoleDeleteResultRead:
+    ensure_builtin_rbac(db)
+
+    role = resolve_role_by_identifier(db, role_identifier=role_identifier)
+    if role is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="角色不存在")
+    if role.is_system:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="系统内置角色不允许删除")
+
+    removed_assignment_count, removed_permission_binding_count = delete_custom_role(db, role=role)
+    return RoleDeleteResultRead(
+        deleted_role_id=role.id,
+        deleted_role_name=role.name,
+        removed_assignment_count=removed_assignment_count,
+        removed_permission_binding_count=removed_permission_binding_count,
+    )
 
 
 @router.post(
