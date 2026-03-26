@@ -33,13 +33,6 @@ models:
     backend: local
     remote_model: null
     enabled: true
-  - name: gbe
-    path: F:\music_player_ai_python\app\schemas\local_models\models--BAAI--bge-base-zh-v1.5
-    dimension: 768
-    description: ''
-    backend: local
-    remote_model: null
-    enabled: true
 vector_db:
   chroma_persist_path: ./data/chroma
 chat:
