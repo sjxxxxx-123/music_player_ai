@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import redis
 from sqlalchemy import delete, select
+from sqlalchemy.exc import DataError
 
 from app.core.database import SessionLocal
 from app.models.conversation_memory import (
@@ -18,6 +19,66 @@ from app.models.conversation_memory import (
     ConversationRuntimeConfig,
 )
 from app.schemas.chat import ChatMessage, SourceItem
+
+
+_SOURCES_STORAGE_MAX_BYTES = 60 * 1024
+_SOURCES_STORAGE_MAX_ITEMS = 12
+_SOURCES_STORAGE_MAX_METADATA_ITEMS = 16
+
+
+def _truncate_text(value: str, max_chars: int) -> str:
+    text = (value or "").strip()
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return text[:max_chars]
+    return text[: max_chars - 1] + "…"
+
+
+def _compact_source_for_storage(item: SourceItem, *, content_max_chars: int, include_metadata: bool) -> dict:
+    payload: dict = {
+        "id": item.id,
+        "score": float(item.score),
+        "source_location": item.source_location,
+        "content": _truncate_text(item.content, content_max_chars),
+    }
+
+    if include_metadata:
+        compact_meta: dict[str, str | int | float | bool | None] = {}
+        for idx, (key, value) in enumerate(item.metadata.items()):
+            if idx >= _SOURCES_STORAGE_MAX_METADATA_ITEMS:
+                break
+            key_text = str(key)[:64]
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                normalized = value
+            else:
+                normalized = _truncate_text(str(value), 256)
+            if isinstance(normalized, str):
+                normalized = _truncate_text(normalized, 256)
+            compact_meta[key_text] = normalized
+        payload["metadata"] = compact_meta
+
+    return payload
+
+
+def _serialize_sources_for_storage(sources: list[SourceItem]) -> str:
+    if not sources:
+        return "[]"
+
+    selected = sources[:_SOURCES_STORAGE_MAX_ITEMS]
+    for content_limit, include_metadata in ((1200, True), (600, True), (300, False), (120, False)):
+        packed = [
+            _compact_source_for_storage(item, content_max_chars=content_limit, include_metadata=include_metadata)
+            for item in selected
+        ]
+        encoded = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
+        while len(encoded.encode("utf-8")) > _SOURCES_STORAGE_MAX_BYTES and len(packed) > 1:
+            packed.pop()
+            encoded = json.dumps(packed, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) <= _SOURCES_STORAGE_MAX_BYTES:
+            return encoded
+
+    return "[]"
 
 
 @dataclass
@@ -467,19 +528,35 @@ class SQLConversationStore:
         sources: list[SourceItem],
         top_similarity_score: float | None,
     ) -> None:
+        sources_json = _serialize_sources_for_storage(sources)
         with SessionLocal() as db:
-            db.add(
-                ConversationMemoryTurn(
-                    conversation_id=conversation_id,
-                    turn_id=uuid4().hex,
-                    user_message=user_message.content,
-                    assistant_message=assistant_message.content,
-                    route=route,
-                    sources_json=json.dumps([item.model_dump() for item in sources], ensure_ascii=False),
-                    top_similarity_score=top_similarity_score,
-                )
+            turn_id = uuid4().hex
+            record = ConversationMemoryTurn(
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                user_message=user_message.content,
+                assistant_message=assistant_message.content,
+                route=route,
+                sources_json=sources_json,
+                top_similarity_score=top_similarity_score,
             )
-            db.flush()
+            db.add(record)
+            try:
+                db.flush()
+            except DataError:
+                db.rollback()
+                db.add(
+                    ConversationMemoryTurn(
+                        conversation_id=conversation_id,
+                        turn_id=turn_id,
+                        user_message=user_message.content,
+                        assistant_message=assistant_message.content,
+                        route=route,
+                        sources_json="[]",
+                        top_similarity_score=top_similarity_score,
+                    )
+                )
+                db.flush()
             self._enforce_limits(db, conversation_id, self.get_max_rounds(conversation_id))
             db.commit()
 

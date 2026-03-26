@@ -43,6 +43,9 @@ Intent = Literal[
 logger = logging.getLogger(__name__)
 
 
+_MIN_CONFIDENCE_FOR_KB_ANSWER = 0.4
+
+
 class AgentState(TypedDict):
     model: str
     temperature: float
@@ -121,6 +124,15 @@ def _source_label(source: SourceItem) -> str:
         if isinstance(value, str) and value.strip():
             return value.strip().replace("\\", "/").split("/")[-1]
     return source.id
+
+
+def _is_conversation_source(source: SourceItem) -> bool:
+    meta = source.metadata or {}
+    source_name = str(meta.get("source") or "").strip().lower()
+    if source_name == "conversation_chat":
+        return True
+    doc_type = str(meta.get("document_type") or meta.get("file_type") or "").strip().lower()
+    return doc_type == "conversation"
 
 
 def _to_int(value) -> int | None:
@@ -906,6 +918,26 @@ def _knowledge_node(state: AgentState) -> AgentState:
             state,
             question=question,
             reason="知识库中未检索到足够相关的内容。",
+        )
+
+    # 仅命中会话沉淀片段时，视为检索不足，回退大模型以避免“自我复读”。
+    if all(_is_conversation_source(item) for item in sources):
+        return _answer_without_kb_sources(
+            state,
+            question=question,
+            reason="仅命中会话沉淀内容，未命中有效文档证据。",
+        )
+
+    # 命中结果相关性过低时，回退大模型回答，避免低质量引用导致答非所问。
+    top_similarity = state.get("top_similarity_score")
+    if top_similarity is not None and float(top_similarity) < _MIN_CONFIDENCE_FOR_KB_ANSWER:
+        return _answer_without_kb_sources(
+            state,
+            question=question,
+            reason=(
+                f"知识库命中相关度不足（最高相似度={float(top_similarity):.4f}），"
+                "已回退到大模型回答。"
+            ),
         )
 
     if _should_route_to_composition(question=question, creator_mode=creator_mode):

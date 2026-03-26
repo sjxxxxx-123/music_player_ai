@@ -489,21 +489,8 @@ def delete_knowledge_base(
             message="知识库已逻辑删除",
         )
 
-    # 检查是否为会话知识库或置顶知识库，如果是则强制清理所有相关数据
-    is_conversation_kb = _is_conversation_knowledge_base(db, kb)
-    is_pinned_kb = _is_pinned_knowledge_base(db, kb)
-
-    if not is_conversation_kb and not is_pinned_kb:
-        # 普通知识库：检查是否有外部引用
-        doc_count = int(db.scalar(select(func.count(Document.id)).where(Document.knowledge_base_id == kb.id)) or 0)
-        chat_log_count = int(db.scalar(select(func.count(ChatLog.id)).where(ChatLog.knowledge_base_id == kb.id)) or 0)
-        if doc_count > 0 or chat_log_count > 0:
-            raise ValueError(
-                f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={chat_log_count}）。"
-            )
-    else:
-        # 会话知识库或置顶知识库：强制清理所有相关数据
-        _force_delete_knowledge_base_data(db, kb)
+    # 物理删除统一走强制清理：一键自动删除文档、向量、聊天日志与落盘文件。
+    _force_delete_knowledge_base_data(db, kb)
 
     # 删除向量库集合
     logger.info(f"尝试删除向量库集合: {kb.chroma_collection_name}")

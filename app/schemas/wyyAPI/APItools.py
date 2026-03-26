@@ -592,16 +592,9 @@ def delete_knowledge_base_local(kb_id: int, mode: str = "logical") -> Dict[str, 
                     "message": "知识库已逻辑删除",
                 }
 
-            cursor.execute("SELECT COUNT(*) AS c FROM documents WHERE knowledge_base_id=%s", (kb_id,))
-            doc_count = int((cursor.fetchone() or {}).get("c", 0))
-            cursor.execute("SELECT COUNT(*) AS c FROM chat_logs WHERE knowledge_base_id=%s", (kb_id,))
-            log_count = int((cursor.fetchone() or {}).get("c", 0))
-
-            if doc_count > 0 or log_count > 0:
-                return {
-                    "success": False,
-                    "error": f"存在外部引用，无法物理删除（documents={doc_count}, chat_logs={log_count}）",
-                }
+            # 一键物理删除：自动清理关联文档与聊天记录。
+            cursor.execute("DELETE FROM documents WHERE knowledge_base_id=%s", (kb_id,))
+            cursor.execute("DELETE FROM chat_logs WHERE knowledge_base_id=%s", (kb_id,))
 
             try:
                 _get_chroma_client().delete_collection(name=row.get("chroma_collection_name"))

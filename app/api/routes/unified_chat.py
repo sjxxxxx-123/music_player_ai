@@ -41,6 +41,8 @@ def _stream_openai_chunks(
     tool_calls: list[dict],
     conversation_kb_id: int | None,
     conversation_kb_ingested: bool | None,
+    latest_turn_id: str | None,
+    rollback_available: bool,
 ) -> Generator[str, None, None]:
     first_chunk = {
         "id": response_id,
@@ -78,6 +80,8 @@ def _stream_openai_chunks(
         "sources": sources,
         "conversation_kb_id": conversation_kb_id,
         "conversation_kb_ingested": conversation_kb_ingested,
+        "latest_turn_id": latest_turn_id,
+        "rollback_available": rollback_available,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
     yield "data: [DONE]\\n\\n"
@@ -108,6 +112,8 @@ def unified_chat_completions(
             tool_calls=tool_calls,
             conversation_kb_id=result.get("conversation_kb_id"),
             conversation_kb_ingested=result.get("conversation_kb_ingested"),
+            latest_turn_id=result.get("latest_turn_id"),
+            rollback_available=result.get("rollback_available", False),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
 
@@ -132,4 +138,6 @@ def unified_chat_completions(
         top_similarity_score=result.get("top_similarity_score"),
         conversation_kb_id=result.get("conversation_kb_id"),
         conversation_kb_ingested=result.get("conversation_kb_ingested"),
+        latest_turn_id=result.get("latest_turn_id"),
+        rollback_available=result.get("rollback_available", False),
     )

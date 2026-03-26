@@ -92,6 +92,8 @@ def _stream_openai_chunks(
     tool_calls: list[dict],
     conversation_kb_id: int | None,
     conversation_kb_ingested: bool | None,
+    latest_turn_id: str | None,
+    rollback_available: bool,
     new_conversation_started: bool = False,
 ) -> Generator[str, None, None]:
     first_chunk = {
@@ -135,6 +137,8 @@ def _stream_openai_chunks(
         "sources": sources,
         "conversation_kb_id": conversation_kb_id,
         "conversation_kb_ingested": conversation_kb_ingested,
+        "latest_turn_id": latest_turn_id,
+        "rollback_available": rollback_available,
         "new_conversation_started": new_conversation_started,
     }
     yield f"data: {json.dumps(final_chunk, ensure_ascii=False)}\\n\\n"
@@ -193,6 +197,8 @@ def chat_completions(
             tool_calls=result.get("tool_calls", []),
             conversation_kb_id=result.get("conversation_kb_id"),
             conversation_kb_ingested=result.get("conversation_kb_ingested"),
+            latest_turn_id=result.get("latest_turn_id"),
+            rollback_available=result.get("rollback_available", False),
             new_conversation_started=result.get("new_conversation_started", False),
         )
         return StreamingResponse(stream_gen, media_type="text/event-stream")
@@ -222,6 +228,8 @@ def chat_completions(
         top_similarity_score=result.get("top_similarity_score"),
         conversation_kb_id=result.get("conversation_kb_id"),
         conversation_kb_ingested=result.get("conversation_kb_ingested"),
+        latest_turn_id=result.get("latest_turn_id"),
+        rollback_available=result.get("rollback_available", False),
         new_conversation_started=result.get("new_conversation_started", False),
     )
 
@@ -469,18 +477,29 @@ def rollback_history(
     conversation_id: str,
     payload: ConversationRollbackRequest,
     current_user: User = Depends(get_current_user),
-) -> dict[str, str]:
-    ok = rollback_conversation_context(
+) -> dict[str, str | bool | int | None]:
+    result = rollback_conversation_context(
         user_id=current_user.id,
         conversation_id=conversation_id,
         turn_id=payload.turn_id,
     )
-    if not ok:
+    if not bool(result.get("ok")):
+        reason = str(result.get("reason") or "turn_not_found")
+        if reason in {"empty_conversation", "no_previous_turn", "noop"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No previous turn can be rolled back.",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target turn_id not found in this conversation.",
         )
-    return {"message": "Conversation rolled back successfully."}
+    return {
+        "message": "Conversation rolled back successfully.",
+        "latest_turn_id": result.get("latest_turn_id"),
+        "rollback_available": bool(result.get("rollback_available")),
+        "removed_turns": int(result.get("removed_turns") or 0),
+    }
 
 
 @router.get("/conversations/{conversation_id}/settings", response_model=ConversationContextConfigResponse)

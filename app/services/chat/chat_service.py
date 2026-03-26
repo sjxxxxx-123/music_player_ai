@@ -136,6 +136,15 @@ def _effective_conversation_config(
     )
 
 
+def _resolve_turn_meta(scoped_conversation_id: str) -> tuple[str | None, bool]:
+    turns = conversation_store.get_turns(scoped_conversation_id)
+    if not turns:
+        return None, False
+    latest_turn_id = turns[-1].turn_id
+    rollback_available = len(turns) >= 2
+    return latest_turn_id, rollback_available
+
+
 def _resolve_conversation_kb_id(
     *,
     db: Session,
@@ -297,6 +306,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             sources=[],
             top_similarity_score=None,
         )
+        latest_turn_id, rollback_available = _resolve_turn_meta(scoped_conversation_id)
         try:
             db.add(ChatLog(user_id=user_id, knowledge_base_id=None, question=merged_question, answer=direct_answer))
             db.commit()
@@ -328,6 +338,8 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
             "max_rounds": max_rounds,
             "conversation_kb_id": conversation_kb_id,
             "conversation_kb_ingested": conversation_kb_ingested,
+            "latest_turn_id": latest_turn_id,
+            "rollback_available": rollback_available,
             "new_conversation_started": new_conversation_started,
         }
 
@@ -399,6 +411,7 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
         sources=result["sources"],
         top_similarity_score=result.get("top_similarity_score"),
     )
+    latest_turn_id, rollback_available = _resolve_turn_meta(scoped_conversation_id)
     try:
         primary_kb_id = selected_kb_ids[0] if selected_kb_ids else None
         db.add(ChatLog(user_id=user_id, knowledge_base_id=primary_kb_id, question=merged_question, answer=filtered_answer))
@@ -431,6 +444,8 @@ def handle_chat_completion(db: Session, payload: ChatCompletionRequest, user_id:
         "max_rounds": max_rounds,
         "conversation_kb_id": conversation_kb_id,
         "conversation_kb_ingested": conversation_kb_ingested,
+        "latest_turn_id": latest_turn_id,
+        "rollback_available": rollback_available,
         "new_conversation_started": new_conversation_started,
     }
 
@@ -466,9 +481,56 @@ def clear_conversation_context(user_id: int, conversation_id: str) -> dict[str, 
     return {"message": "Conversation context cleared."}
 
 
-def rollback_conversation_context(user_id: int, conversation_id: str, turn_id: str) -> bool:
+def rollback_conversation_context(user_id: int, conversation_id: str, turn_id: str) -> dict[str, str | int | bool | None]:
     scoped = _scoped_conversation_id(user_id=user_id, conversation_id=conversation_id)
-    return conversation_store.rollback_to_turn(scoped, turn_id)
+    turns = conversation_store.get_turns(scoped)
+    if not turns:
+        return {
+            "ok": False,
+            "reason": "empty_conversation",
+            "removed_turns": 0,
+            "applied_turn_id": None,
+            "latest_turn_id": None,
+            "rollback_available": False,
+        }
+
+    applied_turn_id = turn_id
+    if turns[-1].turn_id == turn_id:
+        if len(turns) < 2:
+            return {
+                "ok": False,
+                "reason": "no_previous_turn",
+                "removed_turns": 0,
+                "applied_turn_id": None,
+                "latest_turn_id": turns[-1].turn_id,
+                "rollback_available": False,
+            }
+        # 当前端直接传 latest_turn_id 时，按“回滚上一轮”语义回退到上一轮。
+        applied_turn_id = turns[-2].turn_id
+
+    before_len = len(turns)
+    ok = conversation_store.rollback_to_turn(scoped, applied_turn_id)
+    if not ok:
+        return {
+            "ok": False,
+            "reason": "turn_not_found",
+            "removed_turns": 0,
+            "applied_turn_id": None,
+            "latest_turn_id": turns[-1].turn_id,
+            "rollback_available": len(turns) >= 2,
+        }
+
+    after_turns = conversation_store.get_turns(scoped)
+    removed_turns = max(0, before_len - len(after_turns))
+    latest_turn_id = after_turns[-1].turn_id if after_turns else None
+    return {
+        "ok": removed_turns > 0,
+        "reason": "ok" if removed_turns > 0 else "noop",
+        "removed_turns": removed_turns,
+        "applied_turn_id": applied_turn_id,
+        "latest_turn_id": latest_turn_id,
+        "rollback_available": len(after_turns) >= 2,
+    }
 
 
 def set_conversation_max_rounds(user_id: int, conversation_id: str, max_rounds: int) -> int:
